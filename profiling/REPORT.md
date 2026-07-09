@@ -14,8 +14,8 @@
 |---|---|---|
 | 1 | Can free-threading parallelize the frontend **stage** (detok+build) in isolation? | **YES** (1.3–2.48×) |
 | 2 | Can we run engine+frontend in ONE process, no IPC/subprocess (new capability)? | **YES** (matches multi-process ~97%) |
-| 3 | Does in-process improve **inter-token latency** for heavy payloads (logprobs)? | **YES, decisively** (sharded frontend: Mean ITL ~6× / P99 ITL ~7–13× better than multi-process) |
-| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **NO — parity** (~43–45 req/s both; GPU-step-bound, FT can't beat the GPU) |
+| 3 | Does in-process improve **inter-token latency** for heavy payloads (logprobs)? | **YES for heavy payloads** (lp=20: Mean ITL ~6× / P99 ITL ~7–13× better). **Payload-dependent** — no win at lp=0/1 (frontend keeps up); see Table 3d |
+| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **NO — parity** at lp=20 (~45 req/s, GPU-bound); marginally **behind** at lp=0/1 (shared-runtime tax, no offsetting frontend savings) |
 
 Below, every claim is labelled **[STAGE]**, **[CAPABILITY]**, **[LATENCY]**, or **[THROUGHPUT]**.
 
@@ -93,6 +93,28 @@ Multi-process can scale its frontend natively with `--api-server-count N` (N fro
 | **inproc2shard (FT)** | **2 threads** | 45.19 | **45.8** | **45.0** | **140.2** |
 
 → **MP's ITL plateaus at ~264 ms Mean regardless of frontend count** (1→2→4 changes almost nothing). FT = 46 ms. So the win is **NOT** a frontend-parallelism artifact — even frontend-matched (2) or over-matched (4), FT wins **~5.8× Mean / ~7× P99 ITL**. The MP latency floor is **per-step msgpack serialization + ZMQ transport of the logprob payload** (paid on every decode step, engine-side, per DP rank), which adding frontends cannot remove. FT shares memory → passes by reference → eliminates it. [FAIRNESS]
+
+### Table 3d — [SENSITIVITY] Logprobs sweep (lp=0 / lp=1 / lp=20): the FT win is payload-dependent
+
+The FT win is NOT uniform — it appears only when the per-step payload is heavy enough that the multi-process frontend cannot keep up. Same tool/workload (600 prompts, conc 256); `tokens/chunk = mean_ITL / mean_TPOT` (>1 ⇒ MP is falling behind and vLLM is coalescing tokens into bursts). **lp=1 is the realistic RL/GRPO inline-logprobs setting; lp=20 is a stress test; lp=0 is plain generation.**
+
+| logprobs | Config | req/s | Mean ITL (ms) | P99 ITL (ms) | tokens/chunk |
+|---|---|---|---|---|---|
+| **0** (plain) | mp2 | 60.86 | 33.5 | 114.1 | 1.00 |
+| | mp2api2 | 60.91 | 33.7 | 114.2 | 1.00 |
+| | **inproc2shard (FT)** | 59.28 | 33.8 | 113.5 | 1.00 |
+| **1** (GRPO) | mp2 | 57.2 | 33.9 | 114.6 | 1.00 |
+| | mp2api2 | 57.4 | 33.7 | 115.4 | 1.00 |
+| | **inproc2shard (FT)** | 53.4–54.4 | 34.5–35.4 | 119–125 | 1.02 |
+| **20** (stress) | mp2 | 44.1 | 309.7 | 1279.9 | 6.7 |
+| | mp2api2 | 46.1 | 268.6 | 995.4 | 6.2 |
+| | **inproc2shard (FT)** | 45.2 | **45.8** | **140.2** | 1.0 |
+
+Reading the curve:
+- **lp=0 and lp=1: no FT win.** MP's frontend keeps up (tokens/chunk = 1.0 for everyone → no merging → no stall), so there is nothing to fix. ITL is identical across all three, and FT is in fact marginally *behind* on throughput (~3% at lp=0, ~6% at lp=1) and TTFT — it pays a free-threaded shared-runtime tax (atomic refcounts / allocator contention) + thread/TTFT overhead with **no offsetting frontend savings** at light payloads.
+- **lp=20: large FT win.** The payload is heavy enough that MP's single serialized frontend falls behind (tokens/chunk 6.7 → stall→burst, P99 ITL 1.28 s); FT keeps up (1.0, P99 0.14 s). ~6× Mean / ~9× P99 ITL.
+
+**Conclusion.** FT's structural edge = eliminating per-step serialize+IPC of the payload, and its magnitude **scales with payload size**. On this GPU-bound (eager, RTX 2060) box the frontend only becomes the binding stage at heavy payloads (lp=20). For lp=1/GRPO the honest result today is **parity-to-slightly-behind**; the FT win there would require either heavier payloads (top-k logprobs, larger vocab/batch) or a faster GPU (+CUDA graphs) that shrinks the GPU step until the frontend binds even at light payloads — the crossover the hardware ask targets. [SENSITIVITY]
 
 ### Table 4 — Root cause: per-thread CPU during in-process serving (plain, conc 256)
 
