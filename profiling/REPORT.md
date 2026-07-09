@@ -127,12 +127,32 @@ So: **"small ITL ⇒ higher throughput" only holds when the frontend is the bott
 
 The earlier `inproc2ft` regression was a **real implementation flaw I had been benchmarking** (thread-pool per-batch dispatch + allocator contention), not the FT ceiling. Switching to dedicated per-engine threads (`inproc2shard`) removed it and flipped logprobs latency from a loss to a large win.
 
+### Table 3c — [RIGOR] Proof the ITL win is real and NOT a "fake metric" (TPOT vs ITL reconciliation)
+
+The obvious challenge: "huge ITL win but zero throughput win — are you measuring something fake?" Answer, straight from the SAME official `vllm bench serve` output:
+
+`vllm bench serve` defines (backend_request_func.py:338, 343; serve.py:448-450):
+- **TPOT** = `(E2EL − TTFT) / (output_tokens − 1)`, using the server's TRUE token count (`usage.completion_tokens` = 96). Honest per-token *production* time.
+- **ITL** = mean gap **per received SSE chunk**. One entry per chunk, not per token.
+- Therefore `mean_ITL / mean_TPOT = average tokens per streamed SSE chunk`.
+
+| Config | Mean TPOT (ms) | Mean ITL (ms) | **Tokens per SSE chunk** (ITL/TPOT) |
+|---|---|---|---|
+| mp2 | 46.1 | 309.7 | **6.7** |
+| mp2api2 | 43.7 | 268.6 | 6.2 |
+| **inproc2shard (FT)** | 44.6 | 45.8 | **1.0** |
+
+Interpretation:
+- **TPOT is PARITY (46.1 vs 44.6 ms)** — per-token production speed is identical, exactly consistent with throughput parity. A throughput win here would be the *fake* result; we correctly do not claim one.
+- **The ITL gap is a real delivery-smoothness effect, not a speed effect.** Under load MP's single busy frontend falls behind, so vLLM's `RequestOutputCollector` **merges ~6.7 tokens into each SSE chunk** — the client sees a stall (P99 ITL = 1.28 s) then a burst of ~7 tokens. FT keeps up → **1 token per chunk** → steady ~45 ms delivery (P99 ITL = 0.14 s). A streaming consumer (chat UI, RL rollout) genuinely feels MP as freeze-then-dump.
+- **Honest framing for presentation:** lead with correctness + throughput + TPOT parity (proves no cherry-picking), then claim the win as **tail latency / streaming smoothness** (P99 inter-token stall 1.28 s → 0.14 s, ~9×), explicitly NOT a throughput win. Throughput only improves once the GPU is fast enough that the frontend becomes the critical path (fast GPU + CUDA graphs) — the crossover the hardware ask is meant to demonstrate. [RIGOR]
+
 ---
 
 ## 4. Bottom line
 
 1. **[CAPABILITY]** Free-threaded single-process serving is a genuine new capability: engine(s)+frontend in ONE process, no ZMQ/subprocess, at **throughput parity with multi-process** (~43–45 req/s, GPU-bound).
-2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers **Mean ITL ~5.5–6× lower, P99 ITL ~7–13× lower, Median ITL ~2.4× lower** than multi-process, reproducibly across two runs — by eliminating per-step payload serialization AND splitting detok/logprob-build across dedicated per-engine threads off the event loop.
+2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers a **streaming-smoothness / tail-latency** win: **P99 inter-token stall drops ~9× (1.28 s → 0.14 s)**, Mean ITL ~6×, because multi-process falls behind and delivers tokens in bursts of ~7 per SSE chunk while free-threaded delivers 1 token per chunk. This is a *delivery* win, not a production-speed win — **per-token production (TPOT) and throughput are at parity** (see Table 3c), which is the honest and expected result on GPU-bound hardware.
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
 4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs / `torch.compile` / more engines-per-GPU would raise it, and only then does threaded/sharded frontend also become a throughput lever. The machinery is built and gated, ready to translate.
 
@@ -156,3 +176,50 @@ HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 .../python -m pytest tests/ -q
 #   VLLM_FT_THREADED_OUTPUT=1        thread process_outputs
 #   VLLM_FT_FRONTEND_SHARDS=N        N per-engine frontend handler threads (N==M)
 ```
+
+---
+
+## Appendix A — Glossary: SSE chunks, token merging, and why ITL ≠ TPOT
+
+Plain-language explainer backing Table 3c, for defending the ITL numbers.
+
+**SSE (Server-Sent Events).** With `stream=True`, the server keeps the HTTP
+connection open and pushes tokens as they are produced, as repeated frames
+`data: {json}\n\n`. Each such frame is ONE "SSE chunk". In vLLM this is literally
+`yield f"data: {response_json}\n\n"` (entrypoints/openai/completion/serving.py:272,436).
+Normally 1 chunk carries 1 new token — but it can carry several.
+
+**The streaming loop.** `async for i, res in result_generator: ... yield "data: ..."`
+(completion/serving.py:305). Each iteration: pull ONE RequestOutput from that
+request's mailbox, JSON-serialize it (including all 20 logprobs if requested),
+write ONE SSE chunk. So: 1 pull -> 1 chunk; the question is how many *tokens* are
+inside each pull.
+
+**Token merging (backpressure).** Between engine (producer) and the SSE loop
+(consumer) each request has a one-slot mailbox, `RequestOutputCollector`
+(output_processor.py:81). `put()`: if the slot is empty, drop the new output in;
+if it's still full (consumer hasn't picked up the previous token yet), MERGE via
+`self.output.add(output, aggregate=True)`, which concatenates token_ids + logprobs
+(outputs.py:145 `completion.token_ids.extend(...)`). So when the consumer falls
+behind, multiple decode steps' tokens coalesce into a single mailbox entry and are
+delivered as ONE SSE chunk with N tokens. This is normal load-shedding, not a bug —
+but the client experiences it as "stall, then a burst of N tokens".
+
+**Why ITL inflates but TPOT does not.**
+- ITL: the benchmark appends one inter-token-latency sample PER SSE CHUNK RECEIVED
+  (benchmarks/backend_request_func.py:338). A merged chunk of 7 tokens produces ONE
+  big gap (the stall since the last chunk), not 7 small gaps.
+- TPOT: `(E2EL - TTFT) / (output_tokens - 1)` using the server's TRUE token count
+  from `usage.completion_tokens` (serve.py:448; backend_request_func.py:343), so it
+  is immune to chunking.
+- Therefore `mean_ITL / mean_TPOT = average tokens per SSE chunk`.
+
+Measured (logprobs=20): mp2 = 309.7/46.1 = 6.7 tokens/chunk (chronically behind,
+freeze-then-burst); inproc2shard(FT) = 45.8/44.6 = 1.0 token/chunk (keeps up, steady).
+
+**One-line takeaway.** Both configs *produce* tokens at the same rate (TPOT parity,
+throughput GPU-bound). Multi-process cannot *deliver* them fast enough under logprob
+load (single frontend + per-step serialize-over-IPC), so vLLM merges tokens and the
+client sees stall->burst (P99 ITL 1.28 s). Free-threaded delivers each token as made
+(dedicated per-engine threads, no serialization), so delivery is steady (P99 ITL
+0.14 s). The win is streaming smoothness / tail latency, NOT throughput.
