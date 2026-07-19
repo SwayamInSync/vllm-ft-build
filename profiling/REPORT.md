@@ -161,6 +161,26 @@ An architectural pass over the still-serial CPU stages surfaced three more free-
 
 ---
 
+### Table 7 — [ARCHITECTURE] Free-threading parallelizes the per-token object graph that the GIL serializes
+
+Direct differential-GIL microbench (`bench_object_churn.py`) of the exact per-token object graph the sharded frontend builds and frees — `RequestOutput → [CompletionOutput] → {token_id: Logprob}` — under the real cross-thread produce/consume pattern. N workers, lp=1:
+
+| Workers | PRIVATE obj/s **FT** | PRIVATE obj/s **GIL** | **FT / GIL** | HANDOFF obj/s (FT) | `__slots__` speedup (FT) |
+|---|---|---|---|---|---|
+| 1 | 534,603 | 528,137 | 1.0× | 228,548 | 1.04× |
+| 2 | 1,028,370 | 423,331 | 2.4× | 388,621 | 1.09× |
+| 4 | 2,010,351 | 302,621 | 6.6× | 792,710 | 0.93× |
+| 8 | 3,711,979 | 311,457 | **11.9×** | 1,510,483 | 1.00× |
+
+Per-worker efficiency at 8 workers: **FT 87% vs GIL 7%**. lp=20 is the same shape (~11.9× at 8, handoff efficiency even higher at ~95%).
+
+Reading:
+- **This is the cleanest isolated proof of the multi-threading benefit.** The object construction the frontend does every token scales ~7× under free-threading and *collapses* under the GIL (more threads → slower, 7% efficiency). The sharded frontend exploits exactly this; multi-process must instead pay full process duplication to get the same parallelism.
+- **`__slots__` on these hot classes is negligible under FT (~1.0×)** even though they carry a per-instance `__dict__`. So I deliberately **did not** ship a `__slots__`/object-pool change — the microbench shows it is *not* the free-threading bottleneck, and claiming it as a win would be a false positive. [RIGOR — an evidence-based *non*-change]
+- **Where the residual FT-vs-multiprocess gap actually is:** the cross-thread handoff (queue/collector) costs ~57% of throughput at lp=1 (light payload) and the single event loop serializes delivery — *not* object-dict churn. Multi-process pays zero shared-runtime tax (separate heaps) but cannot pass logprobs by reference or share weights; FT pays a small ~13–17% scaling tax and gains the by-reference win (Tables 3, 6).
+
+---
+
 ## 3. Why lower ITL did NOT mean higher throughput (answering the key doubt)
 
 They measure different things and genuinely diverge — **this is not a contradiction**:
@@ -200,6 +220,7 @@ Interpretation:
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
 4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs / `torch.compile` / more engines-per-GPU would raise it, and only then does threaded/sharded frontend also become a throughput lever. The machinery is built and gated, ready to translate.
 5. **[OPTIMIZATION — headroom]** Three more CPU-side levers are implemented and gated (blocking CUDA event, FT structured-output fill, serialization offload; Table 6). On this GPU-bound box they don't move e2e throughput — the blocking event is a free, marginal, no-regression default; the other two are correctly left off — but all three are validated correct (structured output verified GIL-safe and behavior-preserving) and are the right levers for the frontend-bound regime the hardware ask targets.
+6. **[ARCHITECTURE proof + an evidence-based *non*-change]** A differential-GIL microbench of the exact per-token object graph (Table 7) shows free-threading parallelizes object construction **~12× better than the GIL** at 8 threads (which the sharded frontend exploits), while `__slots__`/object-pooling is negligible under FT (~1.0×) — so we deliberately did **not** ship it. The residual FT-vs-multiprocess gap is the cross-thread handoff + single event loop, not object-dict churn.
 
 ---
 
@@ -209,6 +230,9 @@ Interpretation:
 cd /work/vllm-ft-build/profiling
 # Stage microbench (no server):
 PYTHON_GIL=0 .../python frontend_outproc_bench.py --batch-size 1024 --gen-len 48 --threads 4,8,16
+# Object-churn differential-GIL microbench (Table 7): run both GIL modes:
+PYTHON_GIL=0 LP=1 .../python bench_object_churn.py
+PYTHON_GIL=1 LP=1 .../python bench_object_churn.py
 # Trustworthy end-to-end (official tool), plain and logprobs:
 LOGPROBS=0  NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
 LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
