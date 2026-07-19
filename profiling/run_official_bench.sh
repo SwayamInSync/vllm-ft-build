@@ -74,6 +74,35 @@ launch() {
                 --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
+        inproc2shard_blk)
+            # inproc2shard + blocking CUDA sync event: engine step-threads sleep
+            # (instead of spinning a core) while their GPU->CPU copy runs.
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+                VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_BLOCKING_CUDA_EVENT=1 \
+                CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
+                "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
+                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                --no-enable-log-requests --disable-log-stats \
+                >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
+        inproc2shard_ser)
+            # inproc2shard + offload per-chunk SSE model_dump_json to a thread
+            # pool (parallel serialization under FT, matters with logprobs).
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+                VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_SERIALIZE_SHARDS=4 \
+                CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
+                "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
+                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                --no-enable-log-requests --disable-log-stats \
+                >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
+        inproc2shard_all)
+            # inproc2shard + both new levers together.
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+                VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_BLOCKING_CUDA_EVENT=1 VLLM_FT_SERIALIZE_SHARDS=4 \
+                CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
+                "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
+                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                --no-enable-log-requests --disable-log-stats \
+                >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
     esac
 }
 
