@@ -30,8 +30,11 @@ Below, every claim is labelled **[STAGE]**, **[CAPABILITY]**, **[LATENCY]**, or 
 | Multi-engine in-process (M engines, M GPUs, 1 process) | same | `VLLM_FT_INPROC_ENGINES=M` |
 | Sharded multi-threaded frontend (N per-engine handler threads) | `ft_sharded_frontend.py` (new) | `VLLM_FT_FRONTEND_SHARDS=N` |
 | Thread-safe `RequestOutputCollector.put` | `output_processor.py` | (auto with shards) |
+| Blocking CUDA sync event (step-thread sleeps, not spins, during GPU→CPU copy) | `gpu_model_runner.py` | `VLLM_FT_BLOCKING_CUDA_EVENT=1` |
+| FT structured-output parallel bitmask fill (honored GIL-off only) | `structured_output/__init__.py` | `VLLM_FT_FILLMASK_THRESHOLD=n` |
+| Offload per-SSE-chunk `model_dump_json` to a thread pool | `ft_serialize.py` (new) | `VLLM_FT_SERIALIZE_SHARDS=n` |
 
-**28 tests pass.** Default (no-flag) multi-process path unchanged. vLLM footprint: `async_llm.py` +96, `output_processor.py` +283, plus 2 new files.
+**31 tests pass.** Default (no-flag) multi-process path unchanged. vLLM footprint: patch 0006 (`async_llm.py` +96, `output_processor.py` +283, 2 new files) + patch 0007 (+106 lines across 5 files, 1 new file). All gated, serial paths intact.
 
 ---
 
@@ -139,6 +142,25 @@ Ready to translate to frontend-bound hardware with a flag flip.
 
 ---
 
+### Table 6 — [OPTIMIZATION] Three additional CPU-side FT levers (gated, default off)
+
+An architectural pass over the still-serial CPU stages surfaced three more free-threading targets, each implemented behind a flag that defaults to the prior behavior. Benchmarked with the official tool (logprobs=20, 600 prompts, conc 256, 2× RTX 2060), layered on the `inproc2shard` baseline; means over N runs:
+
+| Config | N | req/s (mean [min–max]) | Mean TPOT (ms) | Mean ITL (ms) | P99 ITL (ms) |
+|---|---|---|---|---|---|
+| inproc2shard (baseline) | 3 | 43.85 [42.06–45.67] | 44.45 | 46.21 | 143.29 |
+| + `VLLM_FT_BLOCKING_CUDA_EVENT=1` | 3 | 44.86 [44.52–45.51] | 44.16 | 45.70 | 136.93 |
+| + `VLLM_FT_SERIALIZE_SHARDS=4` | 1 | 42.36 | 46.51 | 48.39 | 157.46 |
+| + both | 1 | 41.47 | 47.43 | 49.45 | 159.19 |
+
+**Honest verdict (GPU-bound HW): no statistically robust e2e throughput change** — every config sits in a ~44 req/s noise band because the GPU step is the ceiling (consistent with the rest of this report). The first run *looked* like a +5.8% blocking-event win, but an interleaved repeat flipped it, so I ran 3× each and report overlapping ranges rather than a lucky single run.
+- **Blocking event** is *free*: neutral-to-marginal, with tighter variance (44.5–45.5 vs 42.1–45.7) and slightly better P99 ITL, no regression → the right default for FT. Its real payoff is on hardware where the spinning step-threads actually starve the parallel CPU threads (fast GPU + more engines/GPU).
+- **Serialization offload** is net-neutral-to-slightly-negative at this payload/model: the per-chunk `run_in_executor` handoff (~tens of µs) cancels the parallel-serialize gain. Correctly default-off; a pure-serialization microbench showed ~2.6× FT-vs-GIL, so it pays off only at heavier payloads / faster GPU.
+
+**Structured output (validated correct, not a perf claim on this HW):** with `VLLM_FT_FILLMASK_THRESHOLD=8` under free-threading, a 12-request guided-JSON batch produces **12/12 valid JSON** and the **parallel bitmask-fill path engages** (11 submits); with the GIL re-enabled the flag is **ignored** (0 submits, serial) → GIL-safe (`validate_structured_output.py`). The stage-level fill speedup (measured 3.5–7× elsewhere) is hidden behind the GPU-bound forward pass here and becomes an e2e lever only on frontend-bound hardware.
+
+---
+
 ## 3. Why lower ITL did NOT mean higher throughput (answering the key doubt)
 
 They measure different things and genuinely diverge — **this is not a contradiction**:
@@ -177,6 +199,7 @@ Interpretation:
 2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers a **streaming-smoothness / tail-latency** win: **P99 inter-token stall drops ~9× (1.28 s → 0.14 s)**, Mean ITL ~6×, because multi-process falls behind and delivers tokens in bursts of ~7 per SSE chunk while free-threaded delivers 1 token per chunk. This is a *delivery* win, not a production-speed win — **per-token production (TPOT) and throughput are at parity** (see Table 3c), which is the honest and expected result on GPU-bound hardware.
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
 4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs / `torch.compile` / more engines-per-GPU would raise it, and only then does threaded/sharded frontend also become a throughput lever. The machinery is built and gated, ready to translate.
+5. **[OPTIMIZATION — headroom]** Three more CPU-side levers are implemented and gated (blocking CUDA event, FT structured-output fill, serialization offload; Table 6). On this GPU-bound box they don't move e2e throughput — the blocking event is a free, marginal, no-regression default; the other two are correctly left off — but all three are validated correct (structured output verified GIL-safe and behavior-preserving) and are the right levers for the frontend-bound regime the hardware ask targets.
 
 ---
 
@@ -189,6 +212,12 @@ PYTHON_GIL=0 .../python frontend_outproc_bench.py --batch-size 1024 --gen-len 48
 # Trustworthy end-to-end (official tool), plain and logprobs:
 LOGPROBS=0  NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
 LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
+# New CPU-side levers layered on the sharded-frontend baseline (Table 6):
+CONFIGS="inproc2shard inproc2shard_blk inproc2shard_ser inproc2shard_all" \
+  LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
+# Structured-output correctness + FT-path engagement (in-process engine):
+PYTHON_GIL=0 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_FT_FILLMASK_THRESHOLD=8 \
+  CUDA_VISIBLE_DEVICES=0 .../python validate_structured_output.py
 # Tests:
 HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 .../python -m pytest tests/ -q
 
@@ -197,6 +226,9 @@ HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 .../python -m pytest tests/ -q
 #   VLLM_FT_INPROC_ENGINES=M         M engines on M GPUs, one process
 #   VLLM_FT_THREADED_OUTPUT=1        thread process_outputs
 #   VLLM_FT_FRONTEND_SHARDS=N        N per-engine frontend handler threads (N==M)
+#   VLLM_FT_BLOCKING_CUDA_EVENT=1    step-thread sleeps (not spins) during GPU->CPU copy
+#   VLLM_FT_FILLMASK_THRESHOLD=n     FT structured-output parallel bitmask fill (GIL-off only)
+#   VLLM_FT_SERIALIZE_SHARDS=n       offload per-SSE-chunk model_dump_json to n threads
 ```
 
 ---
