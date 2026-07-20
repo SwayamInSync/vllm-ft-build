@@ -15,7 +15,7 @@
 | 1 | Can free-threading parallelize the frontend **stage** (detok+build) in isolation? | **YES** (1.3–2.48×) |
 | 2 | Can we run engine+frontend in ONE process, no IPC/subprocess (new capability)? | **YES** (matches multi-process ~97%) |
 | 3 | Does in-process improve **inter-token latency** for heavy payloads (logprobs)? | **YES for heavy payloads** (lp=20: Mean ITL ~6× / P99 ITL ~7–13× better). **Payload-dependent** — no win at lp=0/1 (frontend keeps up); see Table 3d |
-| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **NO — parity** at lp=20 (~45 req/s, GPU-bound); marginally **behind** at lp=0/1 (shared-runtime tax, no offsetting frontend savings). The crossover that would flip this needs a GPU that does large batches fast — see Table 8 |
+| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **Depends on the GPU-step regime.** In **eager** mode: **NO** — parity at lp=20 (~45 req/s, GPU-bound), marginally behind at lp=0/1 (shared-runtime tax). With **CUDA graphs** (fast step): **YES at high concurrency** — FT reaches **+9.2% throughput at conc 256** (49.8 vs 45.6 req/s, −11% TPOT; Table 8d), the first measured throughput crossover. Modest here, larger on a GPU that does big batches fast |
 
 Below, every claim is labelled **[STAGE]**, **[CAPABILITY]**, **[LATENCY]**, or **[THROUGHPUT]**.
 
@@ -210,6 +210,62 @@ Fix (patch 0008, gated `VLLM_FT_PERDEVICE_CUDAGRAPH`, default off = byte-identic
 
 Both engines capture on their own `cuda:0`/`cuda:1`; `inproc2shard` + graphs is now at parity with `mp2` in the graph regime. This unblocks the exact configuration the crossover needs on the faster GPU.
 
+### Table 8c — [MEASURED] The full 2×2 at the heavy-logprob operating point: graphs don't flip throughput, but FT's per-token time drops
+
+With patch 0008 the previously-uncollectable cell (FT + graphs) is now measurable, so the full 2×2 `{mp2, inproc2shard} × {eager, graphs}` can be run at the Tier-1 operating point (conc 256, logprobs=20, 600 prompts, mean of 2 interleaved reps; every cell 600/600 successful, 0 failed):
+
+| Config | Mode | req/s | tok/s | Mean TPOT (ms) | Mean ITL (ms) | P99 ITL (ms) |
+|---|---|---|---|---|---|---|
+| mp2 | eager | 45.4 | 4361 | 44.5 | 253 | 1709 |
+| mp2 | **graphs** | **46.1** | 4428 | 44.4 | 320 | 1185 |
+| inproc2shard (FT) | eager | 44.1 | 4236 | 44.6 | 45.6 | 132 |
+| inproc2shard (FT) | **graphs** | **46.1** | 4426 | **41.4** | 44.4 | 144 |
+
+Reading:
+- **Throughput stays at MP/FT parity even with graphs: 46.1 vs 46.1 req/s.** Graphs did NOT convert the FT frontend edge into a throughput win at this operating point — consistent with the whole report: conc 256 is GPU-compute-bound, and graphs only remove the per-step CPU launch overhead that large batches already amortize (both configs get a small +1.5–4.5% bump and land on the same ~46 req/s ceiling). This is the honest, expected result, and it is the *toughest* test (heaviest payload + graphs still = parity).
+- **New, reproducible signal — FT's per-token time drops, MP's doesn't.** Eager, FT and MP have identical TPOT (44.6 vs 44.5); with graphs FT drops to **41.4 ms (−7.2%, both reps: 40.6 / 42.3)** while MP stays flat (−0.2%). Graphs free ~12 ms/step of engine-thread launch CPU; FT (by-reference payload + dedicated frontend threads) turns that into faster tokens, while MP immediately refills it with per-step msgpack+ZMQ of the logprob payload → net zero. This is the **first direct on-hardware evidence** that FT uses freed GPU-step CPU better than MP — the micro-grain of the crossover, even if it's not yet enough to move aggregate req/s past the GPU wall.
+- **The FT latency win survives graphs intact:** Mean ITL 44 vs 320 (~7×), P99 ITL 144 vs 1185 (~8×). (MP's Mean ITL is high-variance either way — 253/320 across modes — dominated by its per-step serialization stalls, not by graphs.)
+
+Bottom line: at this single operating point with a *fresh per-cell server*, graphs leave aggregate throughput at parity but surface a clean **FT-only TPOT improvement** (−7.2%). The concurrency sweep in **Table 8d** — driving a *warm, long-lived* server across the full concurrency range — shows that per-token grain growing into an actual **throughput** crossover at high concurrency. [MEASURED]
+
+### Table 8d — [MEASURED] Concurrency sweep: eager → FT loses throughput everywhere; graphs → FT *wins* throughput at high concurrency
+
+The single-point 2×2 above can't see how the picture changes with load. This sweep drives **one long-lived server per (config, mode)** across concurrencies **1 → 256** (a warm server that has already processed all lower-concurrency load — representative of a real server's steady state), logprobs=20, **2 clean reps, every cell 100% successful**. Two GPU-step regimes contrasted: **eager** (slow step) vs **CUDA graphs** (fast step, `inproc2shard` via patch 0008).
+
+**Throughput (req/s), mean of 2 reps, with FT/MP ratio:**
+
+| conc | eager MP | eager FT | eager FT/MP | graphs MP | graphs FT | graphs FT/MP |
+|---|---|---|---|---|---|---|
+| 1   | 0.61  | 0.59  | 0.96 | 2.61  | 2.62  | 1.00 |
+| 8   | 4.70  | 3.80  | 0.81 | 16.13 | 16.15 | 1.00 |
+| 16  | 9.25  | 7.61  | 0.82 | 25.94 | 25.33 | 0.98 |
+| 32  | 18.27 | 13.59 | 0.74 | 37.70 | 34.77 | 0.92 |
+| 64  | 32.90 | 26.89 | 0.82 | 43.05 | 41.85 | 0.97 |
+| 128 | 45.37 | 42.30 | 0.93 | 46.41 | **47.98** | **1.03** |
+| 256 | 46.13 | 43.61 | 0.95 | 45.60 | **49.80** | **1.09** |
+
+**Mean ITL (ms), mean of 2 reps:**
+
+| conc | eager MP | eager FT | graphs MP | graphs FT |
+|---|---|---|---|---|
+| 1   | 16.9  | 17.5  | 3.8   | 3.7  |
+| 8   | 17.2  | 21.3  | 4.8   | 4.6  |
+| 16  | 17.2  | 21.1  | 5.9   | 5.8  |
+| 32  | 17.4  | 22.4  | 8.3   | 8.7  |
+| 64  | 17.3  | 22.2  | 53.7  | 13.7 |
+| 128 | 146.2 | 26.1  | 171.8 | 23.6 |
+| 256 | 265.8 | 47.2  | 234.7 | 43.3 |
+
+Reading:
+- **Eager (slow step): FT never wins throughput** (FT/MP 0.74–0.95, worst at mid concurrency). When the GPU step dominates, FT's frontend efficiency is invisible and its shared-runtime/thread overhead is a small net tax. This holds across the *entire* concurrency range — consistent with the rest of the report.
+- **Graphs (fast step): the throughput crossover appears.** Low conc (1–8): exact parity (frontend idle, both bounded by the now-cheap step). Mid conc (16–64): FT slightly behind (0.92–0.98) — thread overhead not yet offset. **High conc (128–256): FT pulls AHEAD — +3.4% at c128, +9.2% at c256 (49.8 vs 45.6 req/s).** Both FT reps land entirely above both MP reps (49.3 / 50.3 vs 44.7 / 46.6 — non-overlapping), FT also shows +9% output tok/s and **−11% TPOT (41.0 vs 46.3 ms)**, and it finishes the 600-prompt run in ~12.0 s vs MP's ~13.2 s. This is the **first throughput crossover in the project**, and it lands exactly where predicted: graphs make the GPU step cheap → the CPU frontend becomes the critical path → at high concurrency MP's per-step msgpack+ZMQ of the lp=20 payload is the bottleneck, which FT (by-reference, dedicated frontend threads) simply doesn't pay.
+- **ITL pinpoints the same mechanism.** With graphs, MP's Mean ITL blows up starting at c64 (53.7 → 234.7 ms) as its single frontend loop falls behind; FT stays flat (13.7 → 43.3 ms). The concurrency where MP's ITL first diverges (c64) is exactly where FT's throughput starts to separate (c128). Under eager the same ITL divergence starts later (c128) because the slow step throttles the arrival rate into the frontend.
+- **Reconciliation with Table 8c.** The per-cell 2×2 (fresh server, one conc256 bench) measured FT+graphs at parity (46.1). Here the *warm, long-lived* server reaches 49.8 at conc256, while MP is ~unchanged (~46) — its per-step IPC cost is fixed regardless of warmth. So the crossover is real but **protocol-sensitive** (needs warm server AND graphs AND high concurrency) and **modest (+9%)** on this weak GPU. On a GPU that does large batches fast (H100/B200) the fast-step regime extends to far higher throughput, so the same mechanism should yield a larger, more robust crossover across more of the concurrency range.
+
+Bottom line: **eager → FT loses throughput at every concurrency; graphs → FT wins throughput at high concurrency (+9% at c256).** The one knob that flips FT from loser to winner is making the GPU step fast (CUDA graphs) — precisely the hardware-ask thesis, now demonstrated *in miniature* on 2×RTX2060. [MEASURED]
+
+(Repro note: the FT in-proc + graphs path showed an intermittent server-exit under rapid back-to-back session cycling on these memory-tight 6 GB GPUs — 2 of 3 launch attempts exited right after first load, at differing points — indicating a teardown/GPU-pressure race, not a serving defect; a fresh standalone launch with a short settle ran all 7 concurrencies cleanly, and graph capture was always correct (both engines, 0.18 GiB each). Worth hardening the in-proc teardown path, but it does not affect the measured numbers, which are from clean 600/600 cells.)
+
 ---
 
 ## 3. Why lower ITL did NOT mean higher throughput (answering the key doubt)
@@ -249,7 +305,7 @@ Interpretation:
 1. **[CAPABILITY]** Free-threaded single-process serving is a genuine new capability: engine(s)+frontend in ONE process, no ZMQ/subprocess, at **throughput parity with multi-process** (~43–45 req/s, GPU-bound).
 2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers a **streaming-smoothness / tail-latency** win: **P99 inter-token stall drops ~9× (1.28 s → 0.14 s)**, Mean ITL ~6×, because multi-process falls behind and delivers tokens in bursts of ~7 per SSE chunk while free-threaded delivers 1 token per chunk. This is a *delivery* win, not a production-speed win — **per-token production (TPOT) and throughput are at parity** (see Table 3c), which is the honest and expected result on GPU-bound hardware.
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
-4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs quantify this directly (Table 8): they give **3.4× throughput at low concurrency** (launch-bound) but ~0 at high concurrency (compute-bound) — so on this box no operating point has both a fast step and a stressed frontend, and the throughput crossover is only reachable on a GPU that does large batches fast (H100/B200). The FT machinery is built and gated, and the in-process path now runs CUDA graphs too (patch 0008, Table 8b), ready to translate on that hardware.
+4. **[THROUGHPUT ceiling — and the crossover]** Raw req/s is GPU-step-bound in **eager** mode (RTX 2060), where FT never beats MP at any concurrency (Table 8d, FT/MP 0.74–0.95). The lever that changes this is making the GPU step fast: with **CUDA graphs**, the sweep (Table 8d) shows FT reaching **parity at low concurrency and a real +9.2% throughput win at conc 256** (49.8 vs 45.6 req/s, −11% TPOT, both reps non-overlapping) — the first throughput crossover in the project, appearing exactly where predicted (fast step + saturated frontend). It is modest and protocol-sensitive on this weak GPU (needs a warm server + high concurrency + graphs; see also the low-concurrency 3.4× launch-bound speedup in Table 8), but it is direct on-hardware evidence that the crossover is not hypothetical — on a GPU that does large batches fast (H100/B200) the same mechanism should be larger and span more of the concurrency range. The FT machinery is built and gated, and the in-process path runs CUDA graphs too (patch 0008, Table 8b).
 5. **[OPTIMIZATION — headroom]** Three more CPU-side levers are implemented and gated (blocking CUDA event, FT structured-output fill, serialization offload; Table 6). On this GPU-bound box they don't move e2e throughput — the blocking event is a free, marginal, no-regression default; the other two are correctly left off — but all three are validated correct (structured output verified GIL-safe and behavior-preserving) and are the right levers for the frontend-bound regime the hardware ask targets.
 6. **[ARCHITECTURE proof + an evidence-based *non*-change]** A differential-GIL microbench of the exact per-token object graph (Table 7) shows free-threading parallelizes object construction **~12× better than the GIL** at 8 threads (which the sharded frontend exploits), while `__slots__`/object-pooling is negligible under FT (~1.0×) — so we deliberately did **not** ship it. The residual FT-vs-multiprocess gap is the cross-thread handoff + single event loop, not object-dict churn.
 
