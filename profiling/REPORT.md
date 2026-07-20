@@ -15,7 +15,7 @@
 | 1 | Can free-threading parallelize the frontend **stage** (detok+build) in isolation? | **YES** (1.3–2.48×) |
 | 2 | Can we run engine+frontend in ONE process, no IPC/subprocess (new capability)? | **YES** (matches multi-process ~97%) |
 | 3 | Does in-process improve **inter-token latency** for heavy payloads (logprobs)? | **YES for heavy payloads** (lp=20: Mean ITL ~6× / P99 ITL ~7–13× better). **Payload-dependent** — no win at lp=0/1 (frontend keeps up); see Table 3d |
-| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **NO — parity** at lp=20 (~45 req/s, GPU-bound); marginally **behind** at lp=0/1 (shared-runtime tax, no offsetting frontend savings) |
+| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **NO — parity** at lp=20 (~45 req/s, GPU-bound); marginally **behind** at lp=0/1 (shared-runtime tax, no offsetting frontend savings). The crossover that would flip this needs a GPU that does large batches fast — see Table 8 |
 
 Below, every claim is labelled **[STAGE]**, **[CAPABILITY]**, **[LATENCY]**, or **[THROUGHPUT]**.
 
@@ -181,6 +181,37 @@ Reading:
 
 ---
 
+### Table 8 — [CROSSOVER] CUDA graphs raise the GPU-step ceiling: the throughput crossover is real but needs a fast GPU
+
+The throughput ceiling in Tables 2–3 is the **eager** decode step. Turning on CUDA graphs for the decode path in an FT-safe way (`-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY` — captures the per-token step **without** torch.compile/inductor, verified "Inductor compilation disabled") removes the per-step CPU kernel-launch overhead. Same-session A/B, `mp2` DP=2, official `vllm bench serve`:
+
+| Concurrency | Workload | Eager req/s | Graphs req/s | Eager TPOT (ms) | Graphs TPOT (ms) | Graphs effect |
+|---|---|---|---|---|---|---|
+| 8 (launch-bound) | lp0 | 4.79 | 16.49 | 16.85 | 4.71 | **3.4× / 3.6×** |
+| 8 | lp20 | 4.65 | 15.69 | 17.19 | 4.69 | 3.4× / 3.7× |
+| 256 (compute-bound) | lp0 | 59.9 | 60.9 | 31.3 | 31.7 | parity |
+| 256 | lp20 | ~45 | 45.5 | 45.0 | 45.0 | parity |
+
+Reading:
+- The decode step carries a ~12 ms/step CPU launch overhead that graphs eliminate. At **low concurrency it dominates → 3.4× throughput**; at **high concurrency large batches amortize it → the step is GPU-compute-bound → graphs give ~0**.
+- **No throughput crossover is reachable on THIS hardware:** no operating point has BOTH a fast GPU step AND a stressed frontend. Low conc = fast step but idle frontend (8 streams, logprobs ~free); high conc = busy frontend but compute-bound step. So on the RTX 2060 the FT frontend wins only *latency* (Table 3), never throughput.
+- But the two halves are each proven: **(a)** conc8 graphs 3.4× ⇒ a fast step is achievable and a large hidden CPU overhead exists; **(b)** conc256 lp20 (Table 3) ⇒ the FT frontend is decisive when stressed (ITL 46 vs 300 ms). **Together they imply the crossover — FT frontend wins *throughput* — exists on a GPU that does large batches fast (H100 / B200).** This is the strongest single piece of evidence for the hardware ask: the weak GPU can only ever show one half at a time.
+
+### Table 8b — [CHALLENGE + FIX] In-process multi-engine + CUDA graphs: a process-baked assumption, now fixed
+
+Enabling graphs exposed a real defect in the in-process path: multi-engine FT serving crashed at serve time with `RuntimeError: CUDA graph capturing detected at an inappropriate time`. The capture bookkeeping (`CUDAGraphWrapper._all_instances`, `clear_all_graphs()`, the `cudagraph_capturing_enabled` module flag) assumes **one engine per process** — engine 1's memory-profiling capture wiped engine 0's already-captured graphs, so at serving engine 0 tried an on-the-fly recapture that the (now-disabled) global flag rejected. Multi-process is immune because each process has its own class globals. This is the same class of "process-baked assumption" as the earlier `forward_context` and async-in-proc fixes.
+
+Fix (patch 0008, gated `VLLM_FT_PERDEVICE_CUDAGRAPH`, default off = byte-identical stock behavior): scope the profiling-time capture bookkeeping to the current engine's device so building engine *i* never clears engine *<i*'s graphs; each engine then keeps its graphs and no serving-time recapture is attempted. Validated (conc8, graphs on):
+
+| config | before fix | after fix | req/s | TPOT (ms) |
+|---|---|---|---|---|
+| `inproc2shard` + graphs (flag ON) | 100% HTTP 500 | **64/64 ok, 0 failed** | 16.24 | 4.55 |
+| `mp2` + graphs (stock path, flag off) | ok | ok — **no regression** | 16.20 | 4.68 |
+
+Both engines capture on their own `cuda:0`/`cuda:1`; `inproc2shard` + graphs is now at parity with `mp2` in the graph regime. This unblocks the exact configuration the crossover needs on the faster GPU.
+
+---
+
 ## 3. Why lower ITL did NOT mean higher throughput (answering the key doubt)
 
 They measure different things and genuinely diverge — **this is not a contradiction**:
@@ -218,7 +249,7 @@ Interpretation:
 1. **[CAPABILITY]** Free-threaded single-process serving is a genuine new capability: engine(s)+frontend in ONE process, no ZMQ/subprocess, at **throughput parity with multi-process** (~43–45 req/s, GPU-bound).
 2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers a **streaming-smoothness / tail-latency** win: **P99 inter-token stall drops ~9× (1.28 s → 0.14 s)**, Mean ITL ~6×, because multi-process falls behind and delivers tokens in bursts of ~7 per SSE chunk while free-threaded delivers 1 token per chunk. This is a *delivery* win, not a production-speed win — **per-token production (TPOT) and throughput are at parity** (see Table 3c), which is the honest and expected result on GPU-bound hardware.
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
-4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs / `torch.compile` / more engines-per-GPU would raise it, and only then does threaded/sharded frontend also become a throughput lever. The machinery is built and gated, ready to translate.
+4. **[THROUGHPUT ceiling]** Raw req/s is GPU-step-bound here (eager mode, RTX 2060) → parity is the ceiling; FT can't beat the GPU. CUDA graphs quantify this directly (Table 8): they give **3.4× throughput at low concurrency** (launch-bound) but ~0 at high concurrency (compute-bound) — so on this box no operating point has both a fast step and a stressed frontend, and the throughput crossover is only reachable on a GPU that does large batches fast (H100/B200). The FT machinery is built and gated, and the in-process path now runs CUDA graphs too (patch 0008, Table 8b), ready to translate on that hardware.
 5. **[OPTIMIZATION — headroom]** Three more CPU-side levers are implemented and gated (blocking CUDA event, FT structured-output fill, serialization offload; Table 6). On this GPU-bound box they don't move e2e throughput — the blocking event is a free, marginal, no-regression default; the other two are correctly left off — but all three are validated correct (structured output verified GIL-safe and behavior-preserving) and are the right levers for the frontend-bound regime the hardware ask targets.
 6. **[ARCHITECTURE proof + an evidence-based *non*-change]** A differential-GIL microbench of the exact per-token object graph (Table 7) shows free-threading parallelizes object construction **~12× better than the GIL** at 8 threads (which the sharded frontend exploits), while `__slots__`/object-pooling is negligible under FT (~1.0×) — so we deliberately did **not** ship it. The residual FT-vs-multiprocess gap is the cross-thread handoff + single event loop, not object-dict churn.
 
@@ -236,6 +267,9 @@ PYTHON_GIL=1 LP=1 .../python bench_object_churn.py
 # Trustworthy end-to-end (official tool), plain and logprobs:
 LOGPROBS=0  NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
 LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
+# CUDA-graph crossover (Table 8): EAGER=0 turns on FT-safe decode graphs.
+# Low conc exposes the 3.4x step win; the in-proc configs run graphs via patch 0008:
+EAGER=0 CONFIGS="mp2 inproc2shard" LOGPROBS=0 NUM_PROMPTS=200 CONC=8 ./run_official_bench.sh
 # New CPU-side levers layered on the sharded-frontend baseline (Table 6):
 CONFIGS="inproc2shard inproc2shard_blk inproc2shard_ser inproc2shard_all" \
   LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
@@ -253,6 +287,8 @@ HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 .../python -m pytest tests/ -q
 #   VLLM_FT_BLOCKING_CUDA_EVENT=1    step-thread sleeps (not spins) during GPU->CPU copy
 #   VLLM_FT_FILLMASK_THRESHOLD=n     FT structured-output parallel bitmask fill (GIL-off only)
 #   VLLM_FT_SERIALIZE_SHARDS=n       offload per-SSE-chunk model_dump_json to n threads
+#   VLLM_FT_PERDEVICE_CUDAGRAPH=1    per-device CUDA-graph scoping for in-proc multi-engine (Table 8b)
+# Harness: EAGER=0 enables FT-safe CUDA graphs (default EAGER=1 = --enforce-eager)
 ```
 
 ---
