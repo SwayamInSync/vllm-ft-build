@@ -55,3 +55,43 @@ def test_offload_flag_matches_shard_count():
     # Default (env unset in the test suite) must be off; the flag must be
     # consistent with the shard count so the serial path is preserved.
     assert ft_serialize.OFFLOAD is (ft_serialize._SHARDS > 0)
+
+
+def test_run_in_pool_executes_off_thread_with_args():
+    calling = threading.get_ident()
+    seen: dict[str, int] = {}
+
+    def build(a: int, b: int, *, tag: str) -> str:
+        seen["tid"] = threading.get_ident()
+        return f"{tag}:{a + b}"
+
+    out = asyncio.run(ft_serialize.run_in_pool(build, 2, 3, tag="sum"))
+    assert out == "sum:5"
+    assert seen["tid"] != calling  # ran on a pool worker thread
+
+
+def test_run_in_pool_propagates_exceptions():
+    def boom() -> str:
+        raise ValueError("kaboom")
+
+    async def _run():
+        return await ft_serialize.run_in_pool(boom)
+
+    try:
+        asyncio.run(_run())
+    except ValueError as e:
+        assert str(e) == "kaboom"
+    else:  # pragma: no cover - must raise
+        raise AssertionError("exception was not propagated from the pool")
+
+
+def test_run_in_pool_matches_inline_render():
+    # The offloaded render must equal the inline render byte-for-byte: the whole
+    # point is that enabling the flag changes only *where* the work runs.
+    chunk = _make_chunk()
+
+    def render() -> str:
+        return chunk.model_dump_json(exclude_unset=True)
+
+    offloaded = asyncio.run(ft_serialize.run_in_pool(render))
+    assert offloaded == render()

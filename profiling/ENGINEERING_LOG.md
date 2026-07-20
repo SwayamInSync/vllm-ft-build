@@ -28,9 +28,10 @@
   frontend, so there is nothing for FT to relieve. The FT advantage is **payload-scaled AND
   step-speed-gated**: you need both a fast GPU step and a heavy enough payload.
 - **All source changes are gated (default-OFF) and preserve the stock serial paths byte-for-byte.**
-  Four project patches (`0006`–`0009`) live on top of the build's baseline compat patches, plus a
-  profiling-tooling toggle (`0010`).
-- **31/31 correctness tests pass.** Hardware: 2× RTX 2060 (6 GB, Turing sm_75), 64 CPU cores.
+  Project patches `0006`–`0009` (capability + fixes) live on top of the build's baseline compat
+  patches, plus a profiling-tooling toggle (`0010`) and two profile-driven CPU-side optimizations
+  (`0011` serialize-render offload, `0012` per-thread tokenizers).
+- **37/37 correctness tests pass.** Hardware: 2× RTX 2060 (6 GB, Turing sm_75), 64 CPU cores.
 
 ---
 
@@ -52,9 +53,11 @@ vLLM v0.22.1.
 | **0008** | **Per-device CUDA-graph capture scoping** | **SwayamInSync** | **bug FIX** | 3 files, +51/−9 |
 | **0009** | **RequestOutputCollector output r/m/w lock** | **SwayamInSync** | **bug FIX (no-GIL race)** | 1 file, +62/−24 |
 | **0010** | **Frontend-only torch profiling toggle** | **SwayamInSync** | **tooling (profiling)** | 1 file, +16/−2 |
+| **0011** | **Offload the whole per-chunk completion render** | **SwayamInSync** | **optimization (profile-driven)** | 2 files, +146/−49 |
+| **0012** | **Per-thread tokenizer copies (FT pool bypass)** | **SwayamInSync** | **optimization (profile-driven)** | 1 file, +26/−0 |
 
 Patches **0001–0005 are pre-existing** compat/build fixes (from the base build authors) — listed for
-completeness, **not** part of this project's work. **0006–0010 are this project's work.** The rest of
+completeness, **not** part of this project's work. **0006–0012 are this project's work.** The rest of
 this log concerns those.
 
 ### 2.1 Patch 0006 — Free-threaded single-process serving *(the core capability)*
@@ -89,7 +92,7 @@ Gated, default-OFF, each independent. See `REPORT.md` Table 6 for measured effec
 |---|---|---|
 | `VLLM_FT_BLOCKING_CUDA_EVENT=1` | Engine step thread **sleeps** (blocking CUDA sync event) instead of **spinning** a core during the async GPU→CPU output copy, cutting CPU contention among FT threads. | *Free/neutral* — tighter variance, slightly better P99 ITL, no regression → the right **default for FT**. Real payoff on faster GPUs where spinning starves the parallel CPU threads. |
 | `VLLM_FT_FILLMASK_THRESHOLD=n` | Lowers xgrammar's structured-output **parallel bitmask-fill** threshold; **honored only when the GIL is actually off** (`sys._is_gil_enabled()==False`), so GIL builds keep serial behavior. | Correct & GIL-safe (validated). Neutral on e2e here; it's the right lever for structured-output-heavy load. |
-| `VLLM_FT_SERIALIZE_SHARDS=n` | Offloads per-SSE-chunk `model_dump_json` response serialization to a thread pool so it runs in parallel under FT instead of on the single event loop. New file `entrypoints/openai/ft_serialize.py`. | Net-neutral-to-slightly-negative at this payload (the `run_in_executor` handoff ~tens of µs cancels the gain). Pure-serialization microbench showed ~2.6× FT-vs-GIL, so it pays off at heavier payloads / faster GPU. Correctly **default-off**. |
+| `VLLM_FT_SERIALIZE_SHARDS=n` | Offloads per-SSE-chunk response serialization to a thread pool so it runs in parallel under FT instead of on the single event loop. New file `entrypoints/openai/ft_serialize.py`. **Extended by patch 0011** to offload the *whole* render (logprobs build + model construct + dump), not just the dump. | As dump-only (0007): net-neutral-to-slightly-negative at this payload — the `run_in_executor` handoff (~tens of µs) cancels the gain. Extended to the full render by 0011 because the logprobs build is the bigger half (§7); throughput effect on this GPU-bound box still pending re-measure (t13). Correctly **default-off**. |
 
 ### 2.3 Patch 0008 — Per-device CUDA-graph capture scoping *(FIX — see §3.1)*
 ### 2.4 Patch 0009 — RequestOutputCollector output lock *(FIX — see §3.2)*
@@ -102,6 +105,31 @@ profilers cannot coexist in the single in-proc FT process (the second to start d
 disable Kineto profiler when it's not running"* and only one engine trace is written). Under
 free-threading the single frontend CPU profiler already sees **every thread** in the process, so
 this is sufficient. Default off; stock multi-process profiling unchanged.
+
+### 2.6 Patch 0011 — Offload the whole per-chunk completion render *(profile-driven — see §7)*
+The frontend profiling (§7) showed that under `logprobs` the **logprobs build**
+(`_create_completion_logprobs`) is the dominant per-token event-loop cost and *scales ~3.5× with
+payload* (219→767 ms lp1→lp20), yet patch 0007's `VLLM_FT_SERIALIZE_SHARDS` was offloading **only**
+the final `model_dump_json` — leaving the bigger half inline on the loop (why 0007 measured net-
+neutral). Patch 0011 extends the **same flag** so the *entire* per-chunk unit — build logprobs +
+construct the pydantic response model (which runs the top-5-hot `__log_extra_fields__` wrap
+validator) + serialize — is offloaded as one hop via a new `ft_serialize.run_in_pool(fn, …)`
+primitive. The build is factored into a pure method `_render_completion_chunk_json(...)` of immutable
+inputs; the per-request text-offset/token counters are **snapshotted on the loop thread** at the
+exact points the serial path reads them (offset *before* the delta, token count *after*), so counter
+order stays strict and only scalars cross to the worker. **Default path (flag unset) runs the method
+inline — byte-identical output, verified live (§7).**
+
+### 2.7 Patch 0012 — Per-thread tokenizer copies *(profile-driven — see §7)*
+The #1 raw hot line on the lp20 shard threads (`queue.py:137 put`, ~405 ms/shard) was ground-truthed
+(trace stack-nesting probe) to the **stock tokenizer pool**: `tokenizers/hf.py maybe_make_thread_pool`
+returns the borrowed tokenizer to a shared `queue.Queue` on **every** detok call (~19.8k×/shard), and
+the blocking `put` re-acquires the queue's `not_full` condition and issues a `notify()` each token.
+Patch 0012 adds a gated fast path (`VLLM_FT_TOKENIZER_THREADLOCAL=1`): for the small fixed set of
+long-lived FT worker threads, give each thread its own private deep-copied tokenizer via
+`threading.local` and never touch the shared queue — bounded memory (one copy per calling thread) for
+zero cross-thread sync per call. Unit test proves it: 50 decodes = 50 pool `put`s by default vs **0**
+with the flag. Default-off; the shared-pool borrow/return path is preserved exactly.
 
 ---
 
@@ -226,7 +254,8 @@ fast-step + heavy-payload + high-concurrency corner (§7).
 | `VLLM_FT_THREADED_OUTPUT=1` | Thread-pool `process_outputs` (superseded by shards for logprobs) | 0006 |
 | `VLLM_FT_BLOCKING_CUDA_EVENT=1` | Step thread sleeps (not spins) during GPU→CPU copy | 0007 |
 | `VLLM_FT_FILLMASK_THRESHOLD=n` | FT structured-output parallel bitmask fill (GIL-off only) | 0007 |
-| `VLLM_FT_SERIALIZE_SHARDS=n` | Offload per-SSE-chunk `model_dump_json` to n threads | 0007 |
+| `VLLM_FT_SERIALIZE_SHARDS=n` | Offload the **whole** per-SSE-chunk render (logprobs build + pydantic model construct + `model_dump_json`) to n threads — extended from dump-only by 0011 | 0007/0011 |
+| `VLLM_FT_TOKENIZER_THREADLOCAL=1` | Per-thread private tokenizer copies (bypass the shared `queue.Queue` borrow pool) for the fixed FT worker threads | 0012 |
 | `VLLM_FT_PERDEVICE_CUDAGRAPH=1` | Per-device CUDA-graph scoping for in-proc multi-engine | 0008 |
 | `VLLM_FT_PROFILE_FRONTEND_ONLY=1` | Profile only the frontend (skip per-engine worker profilers) so one Kineto session works in-proc | 0010 |
 
@@ -257,14 +286,16 @@ Harness knob: `EAGER=0` enables FT-safe CUDA decode graphs (default `EAGER=1` = 
 
 ## 6. Tests
 
-`profiling/tests/` — **31 tests, all passing.** Run with:
+`profiling/tests/` — **37 tests, all passing.** Run with:
 
 ```bash
 HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 /work/vllm-ft-build/.venv/bin/python -m pytest tests/ -q
 ```
 
 Coverage: `test_async_inproc_client.py`, `test_ft_sharded_frontend.py`, `test_threaded_outproc.py`,
-`test_ft_serialize.py`, `test_online_load.py`, `test_frontend_gil_bench.py`, `test_certify.py`.
+`test_ft_serialize.py` (incl. 3 `run_in_pool` tests for the 0011 render offload),
+`test_ft_tokenizer_pool.py` (0012: default-pool-puts vs threadlocal-skips-pool vs multithreaded
+correctness), `test_online_load.py`, `test_frontend_gil_bench.py`, `test_certify.py`.
 
 ---
 
@@ -388,6 +419,36 @@ loop is the serial frontend bottleneck, the sharded FT threads are what convert 
 work into parallel throughput, and the residual costs are logprob serialization + detok + cross-thread
 handoff (not the 0009 collector lock, which shows up only as small `threading` notify/enter/exit lines).
 
+### 2026-07-21 — Patches 0011 + 0012 implemented & correctness-validated (throughput t13 pending)
+
+Acted on the two profile-identified targets from the §7 profiling entry.
+
+- **0011 (serialize-render offload extension):** the profile's finding that the offload was moving the
+  *smaller* half (`to_json` 146→227 ms) while leaving `_create_completion_logprobs` (219→767 ms) inline
+  is now fixed — `VLLM_FT_SERIALIZE_SHARDS` offloads the whole `build-logprobs + construct-chunk + dump`
+  unit as one hop (§2.6). Resolves the §9 "offloads the wrong half" thread.
+- **0012 (per-thread tokenizers):** the lp20 #1 raw hot line (`queue.py:137 put`, ~405 ms/shard) was
+  ground-truthed to the stock tokenizer borrow pool (a shared `queue.Queue` `put` per detok call, ~19.8k
+  ×/shard). `VLLM_FT_TOKENIZER_THREADLOCAL=1` gives each FT worker thread a private tokenizer copy and
+  skips the queue entirely (§2.7).
+
+**Correctness (the gate for both):** `profiling/verify_offload_equiv.sh` launches the FT `inproc2shard`
++ CUDA-graphs server twice — flags **OFF** (baseline) then **ON**
+(`VLLM_FT_SERIALIZE_SHARDS=2 VLLM_FT_TOKENIZER_THREADLOCAL=1`) — and reconstructs 8 greedy completions
+with `logprobs=5` (text + per-token logprobs + top-k) from the streaming API. Result: **byte-for-byte
+identical** JSON across the two configs ⇒ the render refactor and the tokenizer swap are output-
+preserving. GPUs cleaned to 0 MiB by explicit PID after each phase.
+
+**Tests:** 37/37 pass (31 prior + 3 `run_in_pool` + 3 tokenizer-pool). The tokenizer test is itself a
+proof: 50 decodes ⇒ 50 pool `put`s by default, **0** with the flag.
+
+**Throughput not yet re-measured** on this box. Honest prior expectation (state either way when
+measured): on this GPU-bound 2×RTX2060, e2e throughput has consistently sat in a noise band regardless
+of CPU-side levers, so the realistic outcome is *neutral-to-marginal here* with the real payoff on a
+faster-step (graphs/H100) regime where the event loop / shard threads are the critical path. The value
+booked now is **correct, gated, profile-targeted** removal of the two largest serial frontend costs the
+trace localized; the t13 sweep (lp1 + lp20, eager + graphs, conc sweep) will quantify it.
+
 ---
 
 ## 8. Chronological journey (condensed narrative)
@@ -419,6 +480,21 @@ handoff (not the 0009 collector lock, which shows up only as small `threading` n
 
 - **Push branch:** `ft-inproc-serving` is several commits ahead of origin, not pushed (held for user).
 - **Harden in-proc teardown** (`AsyncInprocClient.shutdown never awaited`) — §3.4, low priority.
+- **✅ RESOLVED (patch 0011) — serialize-shards now offloads the whole render.** *(was: "offloads the
+  WRONG smaller half".)* `VLLM_FT_SERIALIZE_SHARDS` (0007) originally offloaded only
+  `chunk.model_dump_json` (`to_json` = 146→227 ms lp1→lp20) while leaving **`_create_completion_logprobs`
+  (219→767 ms, ~3.4× larger)** *inline on the event loop* — why 0007 measured net-neutral. Patch 0011
+  (§2.6) extends the offload unit to `build-logprobs + construct-chunk + model_dump_json` as ONE
+  `run_in_executor` hop per chunk on the completion path (`completion/serving.py`); output verified
+  byte-identical (§7 2026-07-21). **Still open:** (a) mirror the same extension to the **chat** endpoint
+  (`_create_chat_logprobs` still inline at `chat_completion/serving.py:614/1054`; only `:941` dump
+  offloaded) — the bench uses `/v1/completions` so chat isn't on the measured path, but the gap is
+  identical; (b) **quantify** 0011/0012 throughput (t13 sweep: lp1+lp20 × eager+graphs × conc sweep).
+- **✅ RESOLVED (patch 0012) — tokenizer borrow-pool `put` (the lp20 #1 raw hot line).** Ground-truthed
+  the `queue.py:137 put` hotline (~405 ms/shard) to `tokenizers/hf.py maybe_make_thread_pool` returning
+  the borrowed tokenizer to a shared `queue.Queue` on every detok (~19.8k×/shard).
+  `VLLM_FT_TOKENIZER_THREADLOCAL=1` (§2.7) gives each fixed FT worker thread a private copy and skips the
+  queue. Possible non-thread-local default to try later: `queue.SimpleQueue`.
 - **Where the win could still appear at lp=1 on *this* box:** heavier effective payload (top-k
   logprobs, larger vocab/batch), or shrinking the single-event-loop cost the profile localized
   (§7 profiling entry): the serial loop is dominated by logprob-response serialization
