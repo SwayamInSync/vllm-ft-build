@@ -20,13 +20,20 @@
   stock multi-process (MP) architecture. Requests/outputs cross threads **by reference** instead of
   being msgpack-serialized over ZMQ.
 - **The FT win that is real & measured:** with a **heavy per-step payload (logprobs=20)** the sharded
-  FT frontend gives a large **streaming-latency** win (Mean ITL ~6×, P99 ITL ~7–13× lower than MP)
+  FT frontend gives a large **streaming-latency** win (Mean ITL ~6–9×, P99 ITL ~7–13× lower than MP)
   and, once **CUDA graphs** make the GPU step cheap, a **throughput crossover at high concurrency**
-  (+9.2% req/s at conc 256).
-- **The honest limit:** at the **realistic GRPO payload (logprobs=1)** that throughput crossover
-  **does not survive** — parity-to-slightly-behind — because the light payload never overloads MP's
-  frontend, so there is nothing for FT to relieve. The FT advantage is **payload-scaled AND
-  step-speed-gated**: you need both a fast GPU step and a heavy enough payload.
+  (baseline FT +6–9% req/s at conc 256).
+- **The profile-guided amplifier (patch 0012, 2026-07-20):** eliminating the stock **tokenizer borrow-
+  pool** `queue.put` (the #1 hot line on the lp20 shard threads) via per-thread tokenizer copies grows
+  the lp20 crossover from **+6% to +26% req/s over MP** (59.1 vs 46.9, TPOT −27%) **and lifts the
+  realistic lp=1 payload from −3.6% to parity** with MP. This is the biggest single CPU-side win in the
+  project and it materially updates the "honest limit" below.
+- **The honest limit (as amended by 0012):** the *un-optimized* FT frontend's lp=20 throughput crossover
+  **did not survive at the realistic GRPO payload (logprobs=1)** — parity-to-slightly-behind — because
+  the light payload never overloaded MP's frontend. Patch 0012 removes the dominant shard-thread serial
+  cost, so lp=1 now reaches **parity** and lp=20 widens sharply. The FT advantage remains **payload-
+  scaled AND step-speed-gated** (fast GPU step + heavy payload help most), but the tokenizer fix pushes
+  the break-even down to the light payload on this box. *(Measured at conc 256; full sweep is follow-up.)*
 - **All source changes are gated (default-OFF) and preserve the stock serial paths byte-for-byte.**
   Project patches `0006`–`0009` (capability + fixes) live on top of the build's baseline compat
   patches, plus a profiling-tooling toggle (`0010`) and two profile-driven CPU-side optimizations
@@ -92,7 +99,7 @@ Gated, default-OFF, each independent. See `REPORT.md` Table 6 for measured effec
 |---|---|---|
 | `VLLM_FT_BLOCKING_CUDA_EVENT=1` | Engine step thread **sleeps** (blocking CUDA sync event) instead of **spinning** a core during the async GPU→CPU output copy, cutting CPU contention among FT threads. | *Free/neutral* — tighter variance, slightly better P99 ITL, no regression → the right **default for FT**. Real payoff on faster GPUs where spinning starves the parallel CPU threads. |
 | `VLLM_FT_FILLMASK_THRESHOLD=n` | Lowers xgrammar's structured-output **parallel bitmask-fill** threshold; **honored only when the GIL is actually off** (`sys._is_gil_enabled()==False`), so GIL builds keep serial behavior. | Correct & GIL-safe (validated). Neutral on e2e here; it's the right lever for structured-output-heavy load. |
-| `VLLM_FT_SERIALIZE_SHARDS=n` | Offloads per-SSE-chunk response serialization to a thread pool so it runs in parallel under FT instead of on the single event loop. New file `entrypoints/openai/ft_serialize.py`. **Extended by patch 0011** to offload the *whole* render (logprobs build + model construct + dump), not just the dump. | As dump-only (0007): net-neutral-to-slightly-negative at this payload — the `run_in_executor` handoff (~tens of µs) cancels the gain. Extended to the full render by 0011 because the logprobs build is the bigger half (§7); throughput effect on this GPU-bound box still pending re-measure (t13). Correctly **default-off**. |
+| `VLLM_FT_SERIALIZE_SHARDS=n` | Offloads per-SSE-chunk response serialization to a thread pool so it runs in parallel under FT instead of on the single event loop. New file `entrypoints/openai/ft_serialize.py`. **Extended by patch 0011** to offload the *whole* render (logprobs build + model construct + dump), not just the dump. | As dump-only (0007): net-neutral-to-slightly-negative at this payload — the `run_in_executor` handoff (~tens of µs) cancels the gain. Extended to the full render by 0011 because the logprobs build is the bigger half (§7); **measured** (2026-07-20, Table 8g): still net-neutral-to-slightly-negative alone on this small-model/GPU box (lp20 −4.9% vs FT-off), harmless combined with 0012. Right lever for heavier payloads / faster GPUs. Correctly **default-off**. |
 
 ### 2.3 Patch 0008 — Per-device CUDA-graph capture scoping *(FIX — see §3.1)*
 ### 2.4 Patch 0009 — RequestOutputCollector output lock *(FIX — see §3.2)*
@@ -118,7 +125,10 @@ primitive. The build is factored into a pure method `_render_completion_chunk_js
 inputs; the per-request text-offset/token counters are **snapshotted on the loop thread** at the
 exact points the serial path reads them (offset *before* the delta, token count *after*), so counter
 order stays strict and only scalars cross to the worker. **Default path (flag unset) runs the method
-inline — byte-identical output, verified live (§7).**
+inline — byte-identical output, verified live (§7).** **Measured (conc256, graphs, §7 2026-07-20):**
+neutral-to-slightly-negative *alone* on this small-model/GPU box (−4.9% req/s vs FT-off at lp20, the
+per-chunk executor handoff cancels the gain — same signature as the 0007 dump-only version), harmless
+when combined with 0012; the right lever for heavier payloads / faster GPUs.
 
 ### 2.7 Patch 0012 — Per-thread tokenizer copies *(profile-driven — see §7)*
 The #1 raw hot line on the lp20 shard threads (`queue.py:137 put`, ~405 ms/shard) was ground-truthed
@@ -129,7 +139,10 @@ Patch 0012 adds a gated fast path (`VLLM_FT_TOKENIZER_THREADLOCAL=1`): for the s
 long-lived FT worker threads, give each thread its own private deep-copied tokenizer via
 `threading.local` and never touch the shared queue — bounded memory (one copy per calling thread) for
 zero cross-thread sync per call. Unit test proves it: 50 decodes = 50 pool `put`s by default vs **0**
-with the flag. Default-off; the shared-pool borrow/return path is preserved exactly.
+with the flag. Default-off; the shared-pool borrow/return path is preserved exactly. **Measured
+(conc256, graphs, §7 2026-07-20): the project's biggest CPU-side win** — +18.8% req/s vs FT-off and
+**+26.2% vs multi-process** at lp20 (TPOT −27%), and it lifts the realistic lp=1 payload from −3.6% to
+**parity** with MP. Lands exactly where the profile pointed (the lp20 shard-thread bottleneck).
 
 ---
 
@@ -419,7 +432,7 @@ loop is the serial frontend bottleneck, the sharded FT threads are what convert 
 work into parallel throughput, and the residual costs are logprob serialization + detok + cross-thread
 handoff (not the 0009 collector lock, which shows up only as small `threading` notify/enter/exit lines).
 
-### 2026-07-21 — Patches 0011 + 0012 implemented & correctness-validated (throughput t13 pending)
+### 2026-07-20 — Patches 0011 + 0012 implemented, correctness-validated & benchmarked (FT vs MP)
 
 Acted on the two profile-identified targets from the §7 profiling entry.
 
@@ -442,12 +455,52 @@ preserving. GPUs cleaned to 0 MiB by explicit PID after each phase.
 **Tests:** 37/37 pass (31 prior + 3 `run_in_pool` + 3 tokenizer-pool). The tokenizer test is itself a
 proof: 50 decodes ⇒ 50 pool `put`s by default, **0** with the flag.
 
-**Throughput not yet re-measured** on this box. Honest prior expectation (state either way when
-measured): on this GPU-bound 2×RTX2060, e2e throughput has consistently sat in a noise band regardless
-of CPU-side levers, so the realistic outcome is *neutral-to-marginal here* with the real payoff on a
-faster-step (graphs/H100) regime where the event loop / shard threads are the critical path. The value
-booked now is **correct, gated, profile-targeted** removal of the two largest serial frontend costs the
-trace localized; the t13 sweep (lp1 + lp20, eager + graphs, conc sweep) will quantify it.
+**Benchmark — FT vs MP, CUDA graphs, conc 256, 600 prompts, mean of 2 reps (all cells 600/600
+successful).** Four FT flag configs (`inproc2shard` + per-device graphs) plus the stock multi-process
+DP=2 baseline (`mp2`, same FT build, same graphs, same operating point). Driver:
+`bench_0011_0012.sh` (FT configs) + `bench_mp2_graphs.sh` (MP); combined via `bench_ft_vs_mp_0011_0012.csv`.
+
+*logprobs=20 (heavy payload):*
+
+| config | req/s | tok/s | TPOT ms | Mean ITL | P99 ITL | vs MP | vs FT-off |
+|---|---|---|---|---|---|---|---|
+| MP (mp2) | 46.86 | 4498 | 44.8 | **323.0** | **1447** | — | −5.8% |
+| FT off (baseline) | 49.75 | 4776 | 41.1 | 43.2 | 115 | +6.2% | — |
+| FT +0011 ser | 47.31 | 4542 | 43.4 | 45.3 | 114 | +1.0% | −4.9% |
+| **FT +0012 tok** | **59.12** | 5675 | **32.9** | 34.2 | 114 | **+26.2%** | **+18.8%** |
+| FT +both | 58.77 | 5643 | 32.3 | 33.6 | 113 | +25.4% | +18.1% |
+
+*logprobs=1 (realistic GRPO, light payload):*
+
+| config | req/s | TPOT ms | Mean ITL | P99 ITL | vs MP | vs FT-off |
+|---|---|---|---|---|---|---|
+| MP (mp2) | 60.33 | 33.9 | 34.0 | 117 | — | +3.7% |
+| FT off (baseline) | 58.15 | 34.3 | 34.4 | 113 | −3.6% | — |
+| FT +0011 ser | 58.72 | 34.4 | 34.7 | 114 | −2.7% | +1.0% |
+| **FT +0012 tok** | 60.09 | 34.2 | 34.5 | 114 | **−0.4% (parity)** | +3.3% |
+| FT +both | 59.90 | 32.4 | 33.6 | 115 | −0.7% | +3.0% |
+
+**Reading (honest):**
+- **0012 (tokenizer thread-local) is the decisive win and it changes the project headline.** At lp20 it
+  takes FT from +6.2% to **+26.2% req/s over multi-process** (59.1 vs 46.9), with TPOT −27% (32.9 vs
+  44.8 ms) — *on top of* the streaming-latency win FT already had (Mean ITL 34 vs 323 ms ≈ **9×**,
+  P99 ITL 114 vs 1447 ms ≈ **13×**). At lp1 it **closes the FT deficit to parity** (−0.4% vs the
+  prior −3.6%), i.e. the realistic-GRPO regression this log previously recorded is gone.
+- **It lands exactly where the profile predicted.** The trace flagged the tokenizer-pool `queue.put` as
+  the #1 raw line on the lp20 *shard* threads — the lp20 bottleneck. Relieving them helps most at lp20
+  (+18.8% vs FT-off) and little at lp1 (+3.3%, where the single event loop, not the shard threads, is the
+  bottleneck). Mechanism and numbers agree.
+- **0011 (serialize-render offload) alone is neutral-to-slightly-negative here** (−4.9% vs FT-off at
+  lp20 — the per-chunk executor handoff cancels its gain on this small model/GPU, same signature as the
+  0007 dump-only version). It does **not** hurt when combined with 0012 (`both` ≈ `tok`), is proven
+  correct (byte-identical), and remains the right lever for heavier payloads / faster GPUs where the
+  event-loop serialization cost dominates. Honest verdict: **0012 wins; 0011 is correct-but-inert on
+  this box.**
+- **Scope caveat:** this is the **conc-256** saturated-frontend operating point (where the crossover
+  lives), graphs on, 2 reps; not a full concurrency sweep. A full 0012 sweep (1→256) to see how far down
+  the concurrency range the enlarged crossover reaches is the natural follow-up. Minor: FT median TTFT
+  runs a touch higher than MP at lp20 (~650–780 vs ~627 ms) from thread scheduling; throughput + ITL
+  dominate. GPUs cleaned to 0 MiB by explicit PID between every config.
 
 ---
 
@@ -473,6 +526,11 @@ trace localized; the t13 sweep (lp1 + lp20, eager + graphs, conc sweep) will qua
 9. **lp=1 line (this session):** launching the realistic-GRPO sweep surfaced a **genuine no-GIL data
    race** → **patch 0009 fix** (§3.2) → clean lp=1 sweep → **crossover does NOT survive at lp=1**
    (Table 8e). Documented, committed, and this log written.
+10. **Profile → optimize (this session):** patch 0010 frontend-only torch profiling localized the two
+    largest serial frontend costs → **patch 0011** (offload the whole per-chunk render) and **patch 0012**
+    (per-thread tokenizers, bypassing the borrow-pool `queue.put`). Measured FT-vs-MP at conc256: **0012
+    turns the lp=20 crossover from +6% into +26% over MP and lifts lp=1 to parity** (§7 2026-07-20).
+    Byte-identical output verified; 37/37 tests; committed as patches 0011/0012.
 
 ---
 
@@ -486,15 +544,18 @@ trace localized; the t13 sweep (lp1 + lp20, eager + graphs, conc sweep) will qua
   (219→767 ms, ~3.4× larger)** *inline on the event loop* — why 0007 measured net-neutral. Patch 0011
   (§2.6) extends the offload unit to `build-logprobs + construct-chunk + model_dump_json` as ONE
   `run_in_executor` hop per chunk on the completion path (`completion/serving.py`); output verified
-  byte-identical (§7 2026-07-21). **Still open:** (a) mirror the same extension to the **chat** endpoint
-  (`_create_chat_logprobs` still inline at `chat_completion/serving.py:614/1054`; only `:941` dump
-  offloaded) — the bench uses `/v1/completions` so chat isn't on the measured path, but the gap is
-  identical; (b) **quantify** 0011/0012 throughput (t13 sweep: lp1+lp20 × eager+graphs × conc sweep).
+  byte-identical (§7 2026-07-20). **Measured (§7 2026-07-20, conc256):** neutral-to-slightly-negative
+  alone here (−4.9% vs FT-off at lp20), harmless combined with 0012. **Still open:** (a) mirror the same
+  extension to the **chat** endpoint (`_create_chat_logprobs` still inline at
+  `chat_completion/serving.py:614/1054`; only `:941` dump offloaded) — the bench uses `/v1/completions`
+  so chat isn't on the measured path, but the gap is identical; (b) full **concurrency sweep** (1→256)
+  with 0012 on, to map how far down the range the enlarged crossover reaches (conc256 measured so far).
 - **✅ RESOLVED (patch 0012) — tokenizer borrow-pool `put` (the lp20 #1 raw hot line).** Ground-truthed
   the `queue.py:137 put` hotline (~405 ms/shard) to `tokenizers/hf.py maybe_make_thread_pool` returning
   the borrowed tokenizer to a shared `queue.Queue` on every detok (~19.8k×/shard).
   `VLLM_FT_TOKENIZER_THREADLOCAL=1` (§2.7) gives each fixed FT worker thread a private copy and skips the
-  queue. Possible non-thread-local default to try later: `queue.SimpleQueue`.
+  queue. **Measured the project's biggest CPU-side win: +26.2% req/s vs MP at lp20, lp=1 → parity**
+  (§7 2026-07-20). Possible non-thread-local default to try later: `queue.SimpleQueue`.
 - **Where the win could still appear at lp=1 on *this* box:** heavier effective payload (top-k
   logprobs, larger vocab/batch), or shrinking the single-event-loop cost the profile localized
   (§7 profiling entry): the serial loop is dominated by logprob-response serialization
