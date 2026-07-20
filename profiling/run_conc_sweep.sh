@@ -54,6 +54,15 @@ launch() {  # $1=cfg $2=mode $3=port ; echoes PID
                 $eflag --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$slog" 2>&1 & echo $! ;;
+        inproc2shard_tok)
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+                VLLM_FT_PERDEVICE_CUDAGRAPH=1 VLLM_FT_FRONTEND_SHARDS=2 \
+                VLLM_FT_TOKENIZER_THREADLOCAL=1 \
+                CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
+                "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$port" \
+                $eflag --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                --no-enable-log-requests --disable-log-stats \
+                >"$slog" 2>&1 & echo $! ;;
     esac
 }
 

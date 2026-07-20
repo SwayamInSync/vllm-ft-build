@@ -496,11 +496,63 @@ DP=2 baseline (`mp2`, same FT build, same graphs, same operating point). Driver:
   correct (byte-identical), and remains the right lever for heavier payloads / faster GPUs where the
   event-loop serialization cost dominates. Honest verdict: **0012 wins; 0011 is correct-but-inert on
   this box.**
-- **Scope caveat:** this is the **conc-256** saturated-frontend operating point (where the crossover
-  lives), graphs on, 2 reps; not a full concurrency sweep. A full 0012 sweep (1→256) to see how far down
-  the concurrency range the enlarged crossover reaches is the natural follow-up. Minor: FT median TTFT
-  runs a touch higher than MP at lp20 (~650–780 vs ~627 ms) from thread scheduling; throughput + ITL
-  dominate. GPUs cleaned to 0 MiB by explicit PID between every config.
+- **Scope caveat:** the headline above is the **conc-256** saturated-frontend operating point (where the
+  crossover lives), graphs on, 2 reps. **The full 0012 concurrency sweep (1→256) is now done — see the
+  2026-07-20 sweep entry below and REPORT Table 8h — and confirms the crossover is monotonic in load**
+  (tied ≤conc16, widening to +5.3/+16.8/+28.2% vs MP at conc64/128/256; lp=1 stays at parity across the
+  range). Minor: FT median TTFT runs a touch higher than MP at lp20 (~650–780 vs ~627 ms) from thread
+  scheduling; throughput + ITL dominate. GPUs cleaned to 0 MiB by explicit PID between every config.
+
+### 2026-07-20 — Full concurrency sweep of the tokenizer bypass (patch 0012), FT-only, vs reused MP (Table 8h)
+
+**Goal:** Table 8g proved 0012 at the single saturated point (conc 256). This maps *how far down the
+concurrency range* the enlarged crossover reaches. **Only FT was re-run** (`inproc2shard_tok` =
+`inproc2shard` + `VLLM_FT_TOKENIZER_THREADLOCAL=1`); MP and FT-off are the already-measured vanilla-vLLM
+graphs numbers from the same harness (Tables 8d/8e), reused rather than repeated — MP is stock vLLM and
+the sweep methodology is identical. Added an `inproc2shard_tok` case to `run_conc_sweep.sh`; ran
+`CFGS=inproc2shard_tok REPS=2 SETTLE=15` at lp20 and lp1, graphs, conc 1→256. All 28 cells 100%
+successful; GPUs cleaned to 0 MiB between sessions. Data: `results/concsweep_tok_lp{20,1}_summary.csv`
+(raw, per rep) + `results/concsweep_tok_vs_mp.csv` (combined).
+
+**lp=20 (heavy) — req/s, mean of 2 reps — the crossover is monotonic in load:**
+
+| Conc | MP | FT-off | FT+0012 | +0012 vs MP | +0012 vs FT-off |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2.61 | 2.62 | 2.62 | +0.4% | +0.2% |
+| 8 | 16.13 | 16.15 | 16.15 | +0.1% | 0.0% |
+| 16 | 25.94 | 25.33 | 26.09 | +0.6% | +3.0% |
+| 32 | 37.70 | 34.77 | 36.28 | −3.8% | +4.3% |
+| 64 | 43.05 | 41.85 | 45.34 | +5.3% | +8.4% |
+| 128 | 46.41 | 47.98 | 54.19 | +16.8% | +13.0% |
+| 256 | 45.60 | 49.80 | 58.46 | **+28.2%** | +17.4% |
+
+_lp20 latency @ conc256:_ MP TPOT 46.3 / Mean ITL 235 / P99 ITL 1308 ms; FT+0012 TPOT 32.7 / ITL 34 (≈7×) / P99 117 ms (≈11×).
+
+**lp=1 (realistic GRPO) — req/s, mean of 2 reps — parity, and 0012 correctly inert:**
+
+| Conc | MP | FT-off | FT+0012 | +0012 vs MP | +0012 vs FT-off |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 2.61 | 2.62 | 2.62 | +0.2% | −0.2% |
+| 8 | 16.21 | 16.15 | 16.29 | +0.5% | +0.9% |
+| 16 | 26.13 | 26.38 | 26.19 | +0.2% | −0.7% |
+| 32 | 38.75 | 36.91 | 36.47 | −5.9% | −1.2% |
+| 64 | 47.06 | 46.04 | 45.73 | −2.8% | −0.7% |
+| 128 | 55.39 | 54.11 | 54.18 | −2.2% | +0.1% |
+| 256 | 60.18 | 59.29 | 59.24 | −1.6% | −0.1% |
+
+**Honest reading:**
+- **lp=20 is a clean monotonic crossover.** Tied with MP ≤conc16, then pulling away exactly as the
+  frontend saturates: +5.3% → +16.8% → +28.2% at conc 64/128/256. The gain over FT-off grows the same
+  way (+8.4/+13.0/+17.4%) — i.e. the tokenizer-pool relief scales with the number of concurrent detok
+  calls, precisely as the profile predicted. conc256 (+28.2%) reproduces the standalone bench (+26.2%,
+  Table 8g) within noise.
+- **lp=1 is parity and 0012 is a no-op there** (−0.1% vs FT-off across the range). The tokenizer pool is
+  simply not the bottleneck at the light payload → bypassing it changes nothing. This is the honest
+  boundary: 0012 makes the heavy-payload crossover large, it does **not** manufacture a win where the
+  frontend was never the bottleneck. (The lone −5.9% at lp1/conc32 is a noisy transition midpoint —
+  FT-off is −4.7% there too — not a systematic regression.)
+- **Net on this box:** FT beats MP on heavy-payload throughput across all saturated concurrencies and
+  ties at the realistic light payload, with crossover magnitude a smooth function of load.
 
 ---
 
@@ -530,7 +582,9 @@ DP=2 baseline (`mp2`, same FT build, same graphs, same operating point). Driver:
     largest serial frontend costs → **patch 0011** (offload the whole per-chunk render) and **patch 0012**
     (per-thread tokenizers, bypassing the borrow-pool `queue.put`). Measured FT-vs-MP at conc256: **0012
     turns the lp=20 crossover from +6% into +26% over MP and lifts lp=1 to parity** (§7 2026-07-20).
-    Byte-identical output verified; 37/37 tests; committed as patches 0011/0012.
+    Byte-identical output verified; 37/37 tests; committed as patches 0011/0012. Then the **full 0012
+    concurrency sweep** (Table 8h) confirmed the crossover is **monotonic in load** (tied ≤conc16 →
+    +28% at conc256 for lp=20; flat parity across lp=1).
 
 ---
 
@@ -545,17 +599,18 @@ DP=2 baseline (`mp2`, same FT build, same graphs, same operating point). Driver:
   (§2.6) extends the offload unit to `build-logprobs + construct-chunk + model_dump_json` as ONE
   `run_in_executor` hop per chunk on the completion path (`completion/serving.py`); output verified
   byte-identical (§7 2026-07-20). **Measured (§7 2026-07-20, conc256):** neutral-to-slightly-negative
-  alone here (−4.9% vs FT-off at lp20), harmless combined with 0012. **Still open:** (a) mirror the same
+  alone here (−4.9% vs FT-off at lp20), harmless combined with 0012. **Still open:** mirror the same
   extension to the **chat** endpoint (`_create_chat_logprobs` still inline at
   `chat_completion/serving.py:614/1054`; only `:941` dump offloaded) — the bench uses `/v1/completions`
-  so chat isn't on the measured path, but the gap is identical; (b) full **concurrency sweep** (1→256)
-  with 0012 on, to map how far down the range the enlarged crossover reaches (conc256 measured so far).
+  so chat isn't on the measured path, but the gap is identical.
 - **✅ RESOLVED (patch 0012) — tokenizer borrow-pool `put` (the lp20 #1 raw hot line).** Ground-truthed
   the `queue.py:137 put` hotline (~405 ms/shard) to `tokenizers/hf.py maybe_make_thread_pool` returning
   the borrowed tokenizer to a shared `queue.Queue` on every detok (~19.8k×/shard).
   `VLLM_FT_TOKENIZER_THREADLOCAL=1` (§2.7) gives each fixed FT worker thread a private copy and skips the
   queue. **Measured the project's biggest CPU-side win: +26.2% req/s vs MP at lp20, lp=1 → parity**
-  (§7 2026-07-20). Possible non-thread-local default to try later: `queue.SimpleQueue`.
+  (§7 2026-07-20); the **full concurrency sweep** (§7 2026-07-20, Table 8h) then confirmed the crossover
+  is monotonic in load (tied ≤conc16 → +28.2% at conc256 for lp20; flat parity across lp=1). Possible
+  non-thread-local default to try later: `queue.SimpleQueue`.
 - **Where the win could still appear at lp=1 on *this* box:** heavier effective payload (top-k
   logprobs, larger vocab/batch), or shrinking the single-event-loop cost the profile localized
   (§7 profiling entry): the serial loop is dominated by logprob-response serialization

@@ -1,0 +1,15 @@
+config,mode,logprobs,conc,rep,successful,req_per_s,out_tok_per_s,mean_tpot_ms,mean_itl_ms,median_itl_ms,p99_itl_ms,median_ttft_ms
+inproc2shard_tok,graphs,20,1,1,80,2.62,251.08,3.74,3.74,3.75,4.12,26.62
+inproc2shard_tok,graphs,20,1,2,80,2.62,251.09,3.73,3.73,3.75,4.18,26.88
+inproc2shard_tok,graphs,20,8,1,240,16.20,1554.97,4.62,4.62,4.60,6.84,52.47
+inproc2shard_tok,graphs,20,8,2,240,16.10,1545.84,4.61,4.62,4.60,6.82,54.34
+inproc2shard_tok,graphs,20,16,1,360,26.08,2503.99,5.60,5.60,5.55,8.85,66.53
+inproc2shard_tok,graphs,20,16,2,360,26.11,2506.20,5.60,5.60,5.56,8.91,65.65
+inproc2shard_tok,graphs,20,32,1,480,35.82,3438.49,7.71,8.35,7.51,24.83,154.73
+inproc2shard_tok,graphs,20,32,2,480,36.74,3527.12,7.65,8.02,7.57,21.58,138.30
+inproc2shard_tok,graphs,20,64,1,600,45.67,4383.95,11.86,12.30,11.52,43.41,223.31
+inproc2shard_tok,graphs,20,64,2,600,45.02,4321.83,11.74,12.21,11.58,30.09,248.56
+inproc2shard_tok,graphs,20,128,1,600,53.84,5168.79,19.13,19.72,18.98,69.46,430.31
+inproc2shard_tok,graphs,20,128,2,600,54.54,5235.73,19.30,20.21,18.93,86.63,413.87
+inproc2shard_tok,graphs,20,256,1,600,58.66,5631.70,32.33,33.86,34.02,116.02,714.91
+inproc2shard_tok,graphs,20,256,2,600,58.26,5592.91,33.01,34.71,33.41,118.10,725.89
