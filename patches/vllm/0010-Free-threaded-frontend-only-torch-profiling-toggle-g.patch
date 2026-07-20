@@ -1,0 +1,58 @@
+From 6627c38fe5799eedf6506a5edd7458c4627dfcc2 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 20 Jul 2026 18:20:53 +0530
+Subject: [PATCH] Free-threaded frontend-only torch profiling toggle (gated)
+
+In-process free-threaded serving runs the AsyncLLM frontend profiler and the
+per-engine worker profilers in a single process. torch/Kineto keeps a
+process-global profiling session, so those torch profilers cannot coexist:
+starting the second fails with "Can't disable Kineto profiler when it's not
+running" and only one (engine rank0) trace is produced.
+
+Add VLLM_FT_PROFILE_FRONTEND_ONLY=1 to skip the per-engine worker profilers in
+start_profile/stop_profile and collect only the AsyncLLM (frontend) CPU trace.
+Under free-threading that single CPU profiler already captures every thread in
+the process (event loop, frontend shard threads, and the engine step threads'
+CPU-side ops), which is the CPU bottleneck surface we want. Default off; stock
+multi-process profiling is unchanged.
+---
+ vllm/v1/engine/async_llm.py | 18 ++++++++++++++++--
+ 1 file changed, 16 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index df58ff0c1..ecae71c61 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -975,13 +975,27 @@ class AsyncLLM(EngineClient):
+             raise self.dead_error
+ 
+     async def start_profile(self, profile_prefix: str | None = None) -> None:
+-        coros = [self.engine_core.profile_async(True, profile_prefix)]
++        # Free-threaded in-proc serving runs the frontend profiler and the
++        # per-engine worker profilers in ONE process. torch/Kineto keeps a
++        # process-global profiling session, so those torch profilers cannot
++        # coexist (the second to start fails with "Can't disable Kineto
++        # profiler when it's not running"). VLLM_FT_PROFILE_FRONTEND_ONLY=1
++        # collects only the AsyncLLM (frontend) CPU trace, which under
++        # free-threading captures every thread in the process (event loop +
++        # frontend shard threads + engine step threads' CPU-side ops).
++        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
++        coros = []
++        if not _frontend_only:
++            coros.append(self.engine_core.profile_async(True, profile_prefix))
+         if self.profiler is not None:
+             coros.append(asyncio.to_thread(self.profiler.start))
+         await asyncio.gather(*coros)
+ 
+     async def stop_profile(self) -> None:
+-        coros = [self.engine_core.profile_async(False)]
++        _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
++        coros = []
++        if not _frontend_only:
++            coros.append(self.engine_core.profile_async(False))
+         if self.profiler is not None:
+             coros.append(asyncio.to_thread(self.profiler.stop))
+         await asyncio.gather(*coros)
+-- 
+2.43.0
+

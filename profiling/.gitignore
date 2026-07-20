@@ -1,5 +1,6 @@
 # Runtime artifacts (regenerable) — never commit
 logs/
+traces/
 *.log
 build.log
 __pycache__/

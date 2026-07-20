@@ -28,7 +28,8 @@
   frontend, so there is nothing for FT to relieve. The FT advantage is **payload-scaled AND
   step-speed-gated**: you need both a fast GPU step and a heavy enough payload.
 - **All source changes are gated (default-OFF) and preserve the stock serial paths byte-for-byte.**
-  Four project patches (`0006`–`0009`) live on top of the build's baseline compat patches.
+  Four project patches (`0006`–`0009`) live on top of the build's baseline compat patches, plus a
+  profiling-tooling toggle (`0010`).
 - **31/31 correctness tests pass.** Hardware: 2× RTX 2060 (6 GB, Turing sm_75), 64 CPU cores.
 
 ---
@@ -50,10 +51,11 @@ vLLM v0.22.1.
 | **0007** | **FT CPU-side serving optimizations** | **SwayamInSync** | **optimization (ADD)** | 5 files, +106/−4 |
 | **0008** | **Per-device CUDA-graph capture scoping** | **SwayamInSync** | **bug FIX** | 3 files, +51/−9 |
 | **0009** | **RequestOutputCollector output r/m/w lock** | **SwayamInSync** | **bug FIX (no-GIL race)** | 1 file, +62/−24 |
+| **0010** | **Frontend-only torch profiling toggle** | **SwayamInSync** | **tooling (profiling)** | 1 file, +16/−2 |
 
 Patches **0001–0005 are pre-existing** compat/build fixes (from the base build authors) — listed for
-completeness, **not** part of this project's work. **0006–0009 are this project's work.** The rest of
-this log concerns those four.
+completeness, **not** part of this project's work. **0006–0010 are this project's work.** The rest of
+this log concerns those.
 
 ### 2.1 Patch 0006 — Free-threaded single-process serving *(the core capability)*
 
@@ -91,6 +93,15 @@ Gated, default-OFF, each independent. See `REPORT.md` Table 6 for measured effec
 
 ### 2.3 Patch 0008 — Per-device CUDA-graph capture scoping *(FIX — see §3.1)*
 ### 2.4 Patch 0009 — RequestOutputCollector output lock *(FIX — see §3.2)*
+
+### 2.5 Patch 0010 — Frontend-only torch profiling toggle *(tooling — see §7 profiling entry)*
+`VLLM_FT_PROFILE_FRONTEND_ONLY=1` makes `AsyncLLM.start_profile`/`stop_profile` skip the
+per-engine worker profilers and collect only the frontend (`async_llm`) CPU trace. Needed because
+torch/Kineto keeps a **process-global** profiling session, so the frontend + per-engine worker
+profilers cannot coexist in the single in-proc FT process (the second to start dies with *"Can't
+disable Kineto profiler when it's not running"* and only one engine trace is written). Under
+free-threading the single frontend CPU profiler already sees **every thread** in the process, so
+this is sufficient. Default off; stock multi-process profiling unchanged.
 
 ---
 
@@ -217,6 +228,7 @@ fast-step + heavy-payload + high-concurrency corner (§7).
 | `VLLM_FT_FILLMASK_THRESHOLD=n` | FT structured-output parallel bitmask fill (GIL-off only) | 0007 |
 | `VLLM_FT_SERIALIZE_SHARDS=n` | Offload per-SSE-chunk `model_dump_json` to n threads | 0007 |
 | `VLLM_FT_PERDEVICE_CUDAGRAPH=1` | Per-device CUDA-graph scoping for in-proc multi-engine | 0008 |
+| `VLLM_FT_PROFILE_FRONTEND_ONLY=1` | Profile only the frontend (skip per-engine worker profilers) so one Kineto session works in-proc | 0010 |
 
 Harness knob: `EAGER=0` enables FT-safe CUDA decode graphs (default `EAGER=1` = `--enforce-eager`).
 
@@ -317,6 +329,67 @@ an even faster GPU. (Refines Table 3d's hypothesis rather than confirming it.)
 
 ---
 
+**2026-07-20 — Perfetto/torch CPU profiling of the FT in-proc + graphs frontend (bottleneck map).**
+Tooling: vLLM's built-in torch profiler (`--profiler-config '{"profiler":"torch","torch_profiler_dir":...,
+"torch_profiler_with_stack":true,"torch_profiler_use_gzip":true}'`), driven by `bench serve --profile`,
+under **patch 0010** `VLLM_FT_PROFILE_FRONTEND_ONLY=1` (only one Kineto session can exist per process;
+see §2.5). Config `inproc2shard` + graphs (`EAGER=0`), conc 256. Trace = gzipped Chrome/Perfetto JSON.
+`profiling/analyze_trace.py` reconstructs per-thread call trees and reports **self (exclusive) time**
+split 4 ways: **WORK** (on-CPU) / **GPU** (`torch.Event.synchronize` spin) / **WAIT** (parked on
+lock/queue/io) / **IDLE** (bg sleep). Driver: `profiling/run_profile.sh`.
+
+⚠️ **Honesty caveat — do not read absolute times as performance.** `with_stack=True` instruments
+*every* Python call, so it (a) depresses throughput (lp20 profiled **19** req/s vs ~45 unprofiled;
+lp1 58.6, near-normal) and (b) **inflates Python-heavy frontend frames** relative to GPU/engine.
+Robust conclusions: the **identity/structure/ordering** of hotspots and the **lp1→lp20 shift** (both
+runs equally instrumented). Not robust: exact ms and busy-%. Raw traces are gitignored (regenerable);
+distilled findings live here.
+
+Per-thread CPU occupancy (self-time; the process has all threads because in-proc + FT):
+
+| thread | lp1 c256 | lp20 c256 |
+|---|---|---|
+| `python` (uvloop event loop) | **busiest, ~70%** | ~50% |
+| `ft-frontend-sha` ×2 (shard threads) | ~43–51% (half-idle) | **busiest, ~63%** |
+| `ft-inproc-engin` ×2 (engine step) | ~50% WORK **+ ~45% GPU-spin** | ~20% WORK + ~13% spin (mostly parked) |
+| `ThreadPoolExecutor` (tokenizer) | ~3.5% | ~1.4% |
+
+⇒ **The frontend bottleneck MOVES with payload — this is the mechanism behind the payload-dependent
+crossover.** At **lp1** the per-token work is light, so most of it runs on the **single event-loop
+thread** (serial → nothing for the 2 shard threads to parallelize → parity/slight loss). At **lp20**
+the heavy per-token work (detok + logprob-dict build) shifts onto the **2 shard threads running in
+parallel** (event loop drops to ~50%) — exactly the work MP would serialize through one loop + per-step
+IPC. That parallel offload is *why* FT wins ITL/throughput at lp20 and not at lp1.
+
+Where the CPU goes (self-time; scales lp1→lp20 shows payload sensitivity):
+- **Event loop = response serialization + HTTP**, all on one thread:
+  `_create_completion_logprobs` **219→767 ms** (builds the OpenAI logprobs payload, decodes each token),
+  `__log_extra_fields__` 344→438 ms, `completion_stream_generator` 328→395 ms,
+  pydantic `to_json` 146→227 ms, then starlette/uvicorn/h11 wire code. → This is precisely the
+  `VLLM_FT_SERIALIZE_SHARDS` (0007) target; the profile shows it is ~¼ of the loop at lp20.
+- **Shard threads = detok + logprob build + handoff:** `hf.decode`/`convert_ids_list_to_tokens`/
+  `to_py_obj` (detok grows most with lp), `logprobs.append_logprobs_for_next_position`, and
+  `queue.put` (the #1 raw line at lp20 — cross-thread handoff). These parallelize across the 2 threads.
+- **Engine threads = per-step CPU + GPU-spin:** `scheduler.update_from_output`/`schedule`,
+  `gpu_model_runner._prepare_inputs`, sampler, plus **`torch.Event.synchronize` ≈1.4 s/engine (~45%) at
+  lp1** — the default non-blocking event spinning on the CPU (the `VLLM_FT_BLOCKING_CUDA_EVENT` target).
+  On this **64-core** box that spin does **not** starve the frontend (cores are plentiful), so blocking
+  the event is a wash here; it matters on core-constrained deployments.
+
+Two FT-independent observations worth noting for the meeting:
+- `__log_extra_fields__` is a pydantic `model_validator(mode="wrap")` that runs on **every** request
+  *and* response-object construction (per SSE chunk) — a consistent top-5 hot line purely as validation
+  overhead. Bypassable via `model_construct` on the hot response path (upstream-flavoured, not FT).
+- Tokenization (chat/encode) is cheap here (~1–3%) — already offloaded + Rust releases the GIL; **not**
+  an FT target on this workload, consistent with the earlier stage map.
+
+Net: the profile **confirms and localizes** the story we measured indirectly — the single asyncio event
+loop is the serial frontend bottleneck, the sharded FT threads are what convert heavy-payload per-token
+work into parallel throughput, and the residual costs are logprob serialization + detok + cross-thread
+handoff (not the 0009 collector lock, which shows up only as small `threading` notify/enter/exit lines).
+
+---
+
 ## 8. Chronological journey (condensed narrative)
 
 1. **Audit of the inherited repo** (`nascheme/vllm_ft_bench`). Verdict: the free-threaded build & the
@@ -347,8 +420,13 @@ an even faster GPU. (Refines Table 3d's hypothesis rather than confirming it.)
 - **Push branch:** `ft-inproc-serving` is several commits ahead of origin, not pushed (held for user).
 - **Harden in-proc teardown** (`AsyncInprocClient.shutdown never awaited`) — §3.4, low priority.
 - **Where the win could still appear at lp=1 on *this* box:** heavier effective payload (top-k
-  logprobs, larger vocab/batch), or profiling the frontend to shrink the cross-thread handoff /
-  single-event-loop cost (the identified residual gap, Table 7 / §3.5).
+  logprobs, larger vocab/batch), or shrinking the single-event-loop cost the profile localized
+  (§7 profiling entry): the serial loop is dominated by logprob-response serialization
+  (`_create_completion_logprobs` + pydantic `to_json` = the `VLLM_FT_SERIALIZE_SHARDS` target) and by
+  `__log_extra_fields__` validator overhead (bypassable with `model_construct`).
+- **Profiling is unblocked** (patch 0010 + `analyze_trace.py`): frontend-only torch trace captures every
+  thread in-proc under FT. Re-run at any operating point with `run_profile.sh`. Caveat: `with_stack`
+  inflates Python frames — trust ordering/structure, not absolute ms.
 - **Hardware ask:** on a GPU that does big batches fast (H100/B200) the fast-step regime extends to far
   higher throughput, so the same mechanism should yield a larger crossover spanning more concurrency
   and reaching lighter payloads.
