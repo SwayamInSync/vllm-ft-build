@@ -15,7 +15,7 @@
 | 1 | Can free-threading parallelize the frontend **stage** (detok+build) in isolation? | **YES** (1.3–2.48×) |
 | 2 | Can we run engine+frontend in ONE process, no IPC/subprocess (new capability)? | **YES** (matches multi-process ~97%) |
 | 3 | Does in-process improve **inter-token latency** for heavy payloads (logprobs)? | **YES for heavy payloads** (lp=20: Mean ITL ~6× / P99 ITL ~7–13× better). **Payload-dependent** — no win at lp=0/1 (frontend keeps up); see Table 3d |
-| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **Depends on the GPU-step regime.** In **eager** mode: **NO** — parity at lp=20 (~45 req/s, GPU-bound), marginally behind at lp=0/1 (shared-runtime tax). With **CUDA graphs** (fast step): **YES at high concurrency** — FT reaches **+9.2% throughput at conc 256** (49.8 vs 45.6 req/s, −11% TPOT; Table 8d), the first measured throughput crossover. Modest here, larger on a GPU that does big batches fast |
+| 4 | Does it beat multi-process on raw **throughput** on THIS hardware? | **Depends on the GPU-step regime AND the payload.** In **eager** mode: **NO** — parity at lp=20 (~45 req/s, GPU-bound), marginally behind at lp=0/1 (shared-runtime tax). With **CUDA graphs** (fast step) **at the heavy lp=20 payload**: **YES at high concurrency** — FT reaches **+9.2% at conc 256** (49.8 vs 45.6 req/s, −11% TPOT; Table 8d), the first measured throughput crossover. **But at the realistic lp=1 GRPO payload the crossover does NOT survive even with graphs** — parity-to-slightly-behind across all concurrency (Table 8e). The win needs both a fast step *and* a heavy payload; modest here, larger on a GPU that does big batches fast |
 
 Below, every claim is labelled **[STAGE]**, **[CAPABILITY]**, **[LATENCY]**, or **[THROUGHPUT]**.
 
@@ -117,7 +117,7 @@ Reading the curve:
 - **lp=0 and lp=1: no FT win.** MP's frontend keeps up (tokens/chunk = 1.0 for everyone → no merging → no stall), so there is nothing to fix. ITL is identical across all three, and FT is in fact marginally *behind* on throughput (~3% at lp=0, ~6% at lp=1) and TTFT — it pays a free-threaded shared-runtime tax (atomic refcounts / allocator contention) + thread/TTFT overhead with **no offsetting frontend savings** at light payloads.
 - **lp=20: large FT win.** The payload is heavy enough that MP's single serialized frontend falls behind (tokens/chunk 6.7 → stall→burst, P99 ITL 1.28 s); FT keeps up (1.0, P99 0.14 s). ~6× Mean / ~9× P99 ITL.
 
-**Conclusion.** FT's structural edge = eliminating per-step serialize+IPC of the payload, and its magnitude **scales with payload size**. On this GPU-bound (eager, RTX 2060) box the frontend only becomes the binding stage at heavy payloads (lp=20). For lp=1/GRPO the honest result today is **parity-to-slightly-behind**; the FT win there would require either heavier payloads (top-k logprobs, larger vocab/batch) or a faster GPU (+CUDA graphs) that shrinks the GPU step until the frontend binds even at light payloads — the crossover the hardware ask targets. [SENSITIVITY]
+**Conclusion.** FT's structural edge = eliminating per-step serialize+IPC of the payload, and its magnitude **scales with payload size**. On this GPU-bound (eager, RTX 2060) box the frontend only becomes the binding stage at heavy payloads (lp=20). For lp=1/GRPO the honest result today is **parity-to-slightly-behind**; the FT win there would require either heavier payloads (top-k logprobs, larger vocab/batch) or a faster GPU (+CUDA graphs) that shrinks the GPU step until the frontend binds even at light payloads — the crossover the hardware ask targets. (Directly tested in **Table 8e**: adding CUDA graphs on *this* GPU is **not** enough at lp=1 — the crossover appears at lp=20 but not lp=1, confirming graphs are necessary but not sufficient; lp=1 needs a yet-faster step or a heavier payload.) [SENSITIVITY]
 
 ### Table 4 — Root cause: per-thread CPU during in-process serving (plain, conc 256)
 
@@ -266,6 +266,50 @@ Bottom line: **eager → FT loses throughput at every concurrency; graphs → FT
 
 (Repro note: the FT in-proc + graphs path showed an intermittent server-exit under rapid back-to-back session cycling on these memory-tight 6 GB GPUs — 2 of 3 launch attempts exited right after first load, at differing points — indicating a teardown/GPU-pressure race, not a serving defect; a fresh standalone launch with a short settle ran all 7 concurrencies cleanly, and graph capture was always correct (both engines, 0.18 GiB each). Worth hardening the in-proc teardown path, but it does not affect the measured numbers, which are from clean 600/600 cells.)
 
+### Table 8e — [MEASURED] Does the crossover survive at logprobs=1 (realistic GRPO)? — No: the crossover is payload-dependent
+
+Table 8d found the throughput crossover at **logprobs=20** (a stress payload). The realistic RL/GRPO inline-logprobs setting is **logprobs=1** — a ~20× lighter per-step payload. This sweep repeats Table 8d's exact graphs-only protocol (one warm long-lived server per config, concurrency 1 → 256, 2 clean reps, **all 28 cells 100% successful**) but at **lp=1**, to answer directly: *does adding CUDA graphs make the FT frontend win at light payloads too?* This is the open question left by Table 3d.
+
+**Throughput (req/s), graphs, mean of 2 reps, with FT/MP ratio:**
+
+| conc | graphs MP | graphs FT | graphs FT/MP |
+|---|---|---|---|
+| 1   | 2.61  | 2.62  | 1.00 |
+| 8   | 16.21 | 16.15 | 1.00 |
+| 16  | 26.13 | 26.38 | 1.01 |
+| 32  | 38.75 | 36.91 | 0.95 |
+| 64  | 47.06 | 46.04 | 0.98 |
+| 128 | 55.39 | 54.11 | 0.98 |
+| 256 | 60.18 | 59.29 | 0.99 |
+
+**Mean / P99 ITL (ms), graphs, mean of 2 reps:**
+
+| conc | MP Mean ITL | FT Mean ITL | MP P99 ITL | FT P99 ITL |
+|---|---|---|---|---|
+| 1   | 3.8   | 3.7   | 4.2   | 4.1   |
+| 8   | 4.8   | 4.7   | 12.4  | 5.8   |
+| 16  | 5.8   | 5.6   | 13.7  | 7.7   |
+| 32  | 8.0   | 7.9   | 19.3  | 21.5  |
+| 64  | 12.6  | 12.2  | 42.3  | 32.0  |
+| 128 | 20.1  | 20.1  | 99.9  | 100.2 |
+| 256 | 34.3  | 33.9  | 116.5 | 114.3 |
+
+Reading:
+- **The win does NOT survive at lp=1.** Throughput is at parity at low concurrency (FT/MP 1.00–1.01) and FT is **marginally behind** at mid–high concurrency (0.95–0.99, worst at c32). There is **no crossover** anywhere — contrast the same graphs protocol at lp=20 (Table 8d), which reached **+9.2% at c256**. TPOT tracks throughput (FT 33.5 vs MP 34.1 ms at c256 — a hair better, within noise), so this is genuine parity, not a hidden trade.
+- **MP's frontend never falls behind at lp=1, so there is nothing for FT to fix.** The Table 8d crossover was *caused by* MP's Mean ITL blowing up (234.7 ms at c256) while FT stayed flat (43.3 ms) — MP's single frontend loop couldn't keep up with the heavy lp=20 payload. At lp=1 that blow-up is **gone**: MP and FT Mean ITL are identical at every concurrency (34.3 vs 33.9 ms at c256) and P99 ITL is identical (116.5 vs 114.3 ms). The light payload lets MP's per-step serialize+IPC keep pace even at c256, so FT's by-reference edge relieves no bottleneck and its small thread/shared-runtime tax shows through as the ~1–5% deficit. (One minor nicety: at c8–c16 FT halves the P99 ITL tail — 5.8 vs 12.4 ms at c8 — but it doesn't convert to throughput and vanishes by c32.)
+- **Mechanism, made precise: the crossover needs BOTH a fast GPU step AND a heavy enough payload.** CUDA graphs (Table 8d) supply the fast step; the payload supplies the frontend pressure. lp=20 has both → FT wins at high conc. lp=1 has the fast step but too little frontend pressure → parity. So graphs are **necessary but not sufficient**: on this GPU, at the realistic lp=1 GRPO payload, the FT frontend advantage is not yet reachable. It would need either a heavier payload (top-k logprobs, larger vocab/batch) **or** a GPU fast enough that even the light lp=1 payload makes the frontend the binding stage — i.e. an *even faster* GPU than the one that already flips lp=20. This refines Table 3d's hypothesis rather than confirming it: adding graphs on **this** box is not enough at lp=1.
+
+Bottom line: **at the realistic lp=1 GRPO payload the FT throughput win does not hold — it is parity-to-slightly-behind across the whole concurrency range, even with CUDA graphs.** The lp=20 crossover (Table 8d) was driven by the heavy payload stressing MP's single frontend loop; remove that pressure and the crossover disappears. The FT frontend win is therefore **payload-scaled** (Table 3d) *and* **step-speed-gated** (Table 8d) — you need both dimensions in the winning corner, and lp=1 on the RTX 2060 sits outside it. [MEASURED]
+
+### Table 8f — [CHALLENGE + FIX] A genuine no-GIL data race in the sharded-frontend output path (patch 0009)
+
+Running the lp=1 sweep was initially **blocked by a real free-threading data race** — the kind of latent single-thread-assumption bug that only surfaces with the GIL off, and only under lp=1's higher completion rate. Worth documenting as a concrete example of the correctness work free-threaded serving requires.
+
+- **Symptom:** with `inproc2shard` + graphs at lp=1, the server served cleanly through c16, reached a healthy ~37 req/s at c32, then a handful of requests failed and the server **died** before c64. Traceback: `output_processor.py … self.output.add(...) → AttributeError: 'NoneType' object has no attribute 'add'`.
+- **Root cause:** `RequestOutputCollector` is a producer/consumer handoff. Under the sharded frontend (`VLLM_FT_FRONTEND_SHARDS>1`), `put()` runs on a frontend **worker thread** while `get()`/`get_nowait()` run on the **event-loop thread**. With the GIL off they truly overlap: `put()` checks `self.output` is non-None → a concurrent `get()` sets `self.output = None` → `put()` dereferences `None`. The existing FT accommodation only marshalled the ready-event `set()` across threads; it never made the `self.output` read-modify-write **atomic**. **lp=1 exposes it (lp=20 didn't) purely because its ~5× higher completion rate produces far more put/get overlap per second** — a textbook rare-interleaving race that heavier payloads accidentally hid.
+- **Fix (patch 0009, gated):** guard the `self.output` read-modify-write in `put`/`get`/`get_nowait` with a `threading.Lock`, engaged **only** when `VLLM_FT_FRONTEND_SHARDS>1`. The default asyncio path uses a shared no-op context manager → zero overhead, byte-for-byte original behaviour. The lock is never held across an `await` or across the cross-thread `call_soon_threadsafe`, so it cannot deadlock or stall the loop.
+- **Validation:** the exact diagnostic that died at c32 now runs **c32 → c256 with 0 failures** (25 → 61 req/s, clean); the full lp=1 sweep above is **28/28 cells 100% successful**; **31/31 correctness tests still pass**; the stock multi-process path is untouched. This is the same class of bug as the Triton FT patches and the per-device CUDA-graph fix (Table 8b): a process-/single-thread-baked assumption that free-threading turns into a real race, fixed behind a flag with the serial path preserved.
+
 ---
 
 ## 3. Why lower ITL did NOT mean higher throughput (answering the key doubt)
@@ -305,7 +349,7 @@ Interpretation:
 1. **[CAPABILITY]** Free-threaded single-process serving is a genuine new capability: engine(s)+frontend in ONE process, no ZMQ/subprocess, at **throughput parity with multi-process** (~43–45 req/s, GPU-bound).
 2. **[LATENCY — the FT win]** With logprobs (the RL-relevant workload), the **sharded FT frontend (`inproc2shard`)** delivers a **streaming-smoothness / tail-latency** win: **P99 inter-token stall drops ~9× (1.28 s → 0.14 s)**, Mean ITL ~6×, because multi-process falls behind and delivers tokens in bursts of ~7 per SSE chunk while free-threaded delivers 1 token per chunk. This is a *delivery* win, not a production-speed win — **per-token production (TPOT) and throughput are at parity** (see Table 3c), which is the honest and expected result on GPU-bound hardware.
 3. **[CORRECTION]** The earlier "FT loses on logprobs" result came from benchmarking the **wrong FT config** (`inproc2ft`, a thread-pool that hits allocator contention). The correct design (`inproc2shard`, dedicated threads) wins. Use `VLLM_FT_FRONTEND_SHARDS=N` (== engines), NOT `VLLM_FT_THREADED_OUTPUT`, for logprobs.
-4. **[THROUGHPUT ceiling — and the crossover]** Raw req/s is GPU-step-bound in **eager** mode (RTX 2060), where FT never beats MP at any concurrency (Table 8d, FT/MP 0.74–0.95). The lever that changes this is making the GPU step fast: with **CUDA graphs**, the sweep (Table 8d) shows FT reaching **parity at low concurrency and a real +9.2% throughput win at conc 256** (49.8 vs 45.6 req/s, −11% TPOT, both reps non-overlapping) — the first throughput crossover in the project, appearing exactly where predicted (fast step + saturated frontend). It is modest and protocol-sensitive on this weak GPU (needs a warm server + high concurrency + graphs; see also the low-concurrency 3.4× launch-bound speedup in Table 8), but it is direct on-hardware evidence that the crossover is not hypothetical — on a GPU that does large batches fast (H100/B200) the same mechanism should be larger and span more of the concurrency range. The FT machinery is built and gated, and the in-process path runs CUDA graphs too (patch 0008, Table 8b).
+4. **[THROUGHPUT ceiling — and the crossover]** Raw req/s is GPU-step-bound in **eager** mode (RTX 2060), where FT never beats MP at any concurrency (Table 8d, FT/MP 0.74–0.95). The lever that changes this is making the GPU step fast: with **CUDA graphs** at the heavy **lp=20** payload, the sweep (Table 8d) shows FT reaching **parity at low concurrency and a real +9.2% throughput win at conc 256** (49.8 vs 45.6 req/s, −11% TPOT, both reps non-overlapping) — the first throughput crossover in the project, appearing exactly where predicted (fast step + saturated frontend). **Crucially, this win is payload-dependent: at the realistic lp=1 GRPO payload the crossover does NOT survive even with graphs** (Table 8e — parity-to-slightly-behind across all concurrency, because the light payload never overloads MP's frontend, so there is nothing for FT to relieve). So the crossover needs **both** a fast GPU step **and** a heavy enough payload; lp=1 on this box has only the first. It is modest and protocol-sensitive on this weak GPU (needs a warm server + high concurrency + graphs + heavy payload; see also the low-concurrency 3.4× launch-bound speedup in Table 8), but it is direct on-hardware evidence that the crossover is not hypothetical — on a GPU that does large batches fast (H100/B200) the same mechanism should be larger, span more of the concurrency range, and reach lighter payloads. The FT machinery is built and gated, and the in-process path runs CUDA graphs too (patch 0008, Table 8b); measuring lp=1 also required fixing a genuine no-GIL data race in the collector (patch 0009, Table 8f).
 5. **[OPTIMIZATION — headroom]** Three more CPU-side levers are implemented and gated (blocking CUDA event, FT structured-output fill, serialization offload; Table 6). On this GPU-bound box they don't move e2e throughput — the blocking event is a free, marginal, no-regression default; the other two are correctly left off — but all three are validated correct (structured output verified GIL-safe and behavior-preserving) and are the right levers for the frontend-bound regime the hardware ask targets.
 6. **[ARCHITECTURE proof + an evidence-based *non*-change]** A differential-GIL microbench of the exact per-token object graph (Table 7) shows free-threading parallelizes object construction **~12× better than the GIL** at 8 threads (which the sharded frontend exploits), while `__slots__`/object-pooling is negligible under FT (~1.0×) — so we deliberately did **not** ship it. The residual FT-vs-multiprocess gap is the cross-thread handoff + single event loop, not object-dict churn.
 
@@ -326,6 +370,9 @@ LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
 # CUDA-graph crossover (Table 8): EAGER=0 turns on FT-safe decode graphs.
 # Low conc exposes the 3.4x step win; the in-proc configs run graphs via patch 0008:
 EAGER=0 CONFIGS="mp2 inproc2shard" LOGPROBS=0 NUM_PROMPTS=200 CONC=8 ./run_official_bench.sh
+# Concurrency sweeps with graphs (one warm server per config, conc 1..256, 2 reps):
+LOGPROBS=20 MODES=graphs CFGS="mp2 inproc2shard" REPS=2 SETTLE=15 SLEEP_BETWEEN=8 ./run_conc_sweep.sh  # Table 8d (crossover)
+LOGPROBS=1  MODES=graphs CFGS="mp2 inproc2shard" REPS=2 SETTLE=15 SLEEP_BETWEEN=8 ./run_conc_sweep.sh  # Table 8e (no crossover at lp=1)
 # New CPU-side levers layered on the sharded-frontend baseline (Table 6):
 CONFIGS="inproc2shard inproc2shard_blk inproc2shard_ser inproc2shard_all" \
   LOGPROBS=20 NUM_PROMPTS=600 CONC=256 ./run_official_bench.sh
@@ -344,6 +391,7 @@ HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 .../python -m pytest tests/ -q
 #   VLLM_FT_FILLMASK_THRESHOLD=n     FT structured-output parallel bitmask fill (GIL-off only)
 #   VLLM_FT_SERIALIZE_SHARDS=n       offload per-SSE-chunk model_dump_json to n threads
 #   VLLM_FT_PERDEVICE_CUDAGRAPH=1    per-device CUDA-graph scoping for in-proc multi-engine (Table 8b)
+#   (patch 0009 adds a gated lock making the sharded-frontend collector r/m/w atomic; Table 8f)
 # Harness: EAGER=0 enables FT-safe CUDA graphs (default EAGER=1 = --enforce-eager)
 ```
 
