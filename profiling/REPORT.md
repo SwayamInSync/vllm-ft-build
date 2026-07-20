@@ -313,9 +313,27 @@ Running the lp=1 sweep was initially **blocked by a real free-threading data rac
 
 ---
 
-### Table 8g — [MEASURED] Two profile-guided CPU optimizations: the tokenizer-pool bypass turns the crossover from payload-fragile into a robust win (patches 0011 + 0012)
+### Table 8g — [PROFILE + MEASURED] The frontend bottleneck map, and the two profile-guided CPU optimizations it motivates: the tokenizer-pool bypass turns the crossover from payload-fragile into a robust win (patches 0011 + 0012)
 
-Tables 8d/8e established that the *un-optimized* FT frontend's lp=20 throughput crossover (**+6–9%**) **did not survive** at the realistic lp=1 GRPO payload. To find *why* and fix it, patch 0010 added a frontend-only torch profiler and the trace was analyzed headlessly (`analyze_trace.py`, 4-way self-time by thread). It localized the two largest **serial** frontend costs, and two gated patches target them directly:
+Tables 8d/8e established that the *un-optimized* FT frontend's lp=20 throughput crossover (**+6–9%**) **did not survive** at the realistic lp=1 GRPO payload. To find *why* and fix it, patch 0010 added a frontend-only torch profiler (`VLLM_FT_PROFILE_FRONTEND_ONLY=1`) and the trace was analyzed headlessly (`analyze_trace.py`, per-thread **self-time** split 4 ways: WORK on-CPU / GPU-spin / WAIT parked / IDLE), on `inproc2shard` + graphs at conc 256.
+
+**Per-thread CPU occupancy (self-time; the FT process holds every thread):**
+
+| thread | lp=1 (light) | lp=20 (heavy) |
+|---|---|---|
+| `python` — uvloop **event loop** (single) | **busiest, ~70%** | ~50% |
+| `ft-frontend-sha` ×2 — **shard threads** | ~43–51% (half-idle) | **busiest, ~63%** |
+| `ft-inproc-engin` ×2 — engine step | ~50% WORK + ~45% GPU-spin | ~20% WORK + ~13% spin (mostly parked) |
+| `ThreadPoolExecutor` — tokenizer | ~3.5% | ~1.4% |
+
+**The finding — the frontend bottleneck MOVES with payload, and this is the mechanism behind the payload-dependent crossover.** At **lp=1** the per-token work is light, so it stays on the **single event-loop thread** (serial → nothing for the 2 shard threads to parallelize → parity/slight loss vs MP). At **lp=20** the heavy per-token work (detok + logprob-dict build) shifts onto the **2 shard threads running in parallel** (the event loop drops to ~50%) — exactly the work MP serializes through one loop + per-step IPC. That parallel offload is *why* FT wins ITL/throughput at lp=20 and not at lp=1 — and it points at precisely which lines to attack:
+- **Event-loop serial costs (the lp=1 ceiling):** `_create_completion_logprobs` **219→767 ms** (builds the OpenAI logprobs payload, decodes each token), `__log_extra_fields__` 344→438 ms (a pydantic wrap-validator that runs on *every* response object), `completion_stream_generator` 328→395 ms, pydantic `to_json` 146→227 ms → the **patch 0011** target.
+- **Shard-thread costs (the lp=20 bottleneck):** detok (`hf.decode` / `convert_ids_list_to_tokens`), `append_logprobs_for_next_position`, and **`queue.put` — the #1 raw line at lp=20** (cross-thread handoff, ~405 ms/shard) → the **patch 0012** target.
+- **Engine GPU-spin:** `torch.Event.synchronize` ≈1.4 s/engine (~45%) at lp1 — the default non-blocking CUDA event spinning on CPU → the `VLLM_FT_BLOCKING_CUDA_EVENT` target; a wash on this **64-core** box (spare cores), matters only when core-constrained.
+
+⚠️ *Profiler honesty:* `with_stack=True` instruments every Python call, which depresses throughput (lp20 profiled **19** vs ~45 req/s unprofiled) and **inflates** Python-heavy frontend frames relative to GPU/engine. Trust the **identity/ordering of the hotspots and the lp1→lp20 shift** (both runs equally instrumented), not the absolute ms. Raw traces are gitignored (regenerable); distilled numbers above.
+
+Two gated patches target the two largest serial costs directly:
 
 - **Patch 0011 — offload the whole per-chunk render.** The profile showed `_create_completion_logprobs` (the logprobs-payload build) is the dominant per-token event-loop cost and *scales ~3.5× with payload* (219→767 ms lp1→lp20), yet patch 0007's `VLLM_FT_SERIALIZE_SHARDS` was offloading only the final `model_dump_json` — leaving the bigger half inline (why 0007 was net-neutral). 0011 extends the **same flag** so the *entire* unit — build logprobs + construct the pydantic model (which runs the top-5-hot `__log_extra_fields__` wrap validator) + serialize — runs off-loop as one `run_in_executor` hop, via a new `ft_serialize.run_in_pool(fn, …)` primitive and a pure `_render_completion_chunk_json(...)` method. Per-request counters are snapshotted on the loop thread at the exact serial-path read points (text offset *before* the delta, token count *after*), so order stays strict and only scalars cross to the worker.
 - **Patch 0012 — per-thread tokenizer copies.** The **#1 raw hot line** on the lp20 *shard* threads (`queue.py:137 put`, ~405 ms/shard) was ground-truthed (trace stack-nesting probe) to the **stock tokenizer borrow pool**: `tokenizers/hf.py maybe_make_thread_pool` returns the borrowed tokenizer to a shared `queue.Queue` on **every** detok call (~19.8k×/shard), and the blocking `put` re-acquires the queue's `not_full` condition and issues a `notify()` per token. `VLLM_FT_TOKENIZER_THREADLOCAL=1` gives each fixed FT worker thread its own private deep-copied tokenizer (`threading.local`) and never touches the shared queue — bounded memory (one copy per calling thread) for zero cross-thread sync. A unit test proves the elimination: 50 decodes = 50 pool `put`s by default vs **0** with the flag.
