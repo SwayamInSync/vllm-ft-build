@@ -1,0 +1,354 @@
+# Free-Threaded vLLM — Engineering Log (code changes, fixes & benchmark journey)
+
+> **Purpose & convention.** This is the *living* engineering record for the free-threaded
+> (CPython 3.14t, no-GIL) vLLM serving work. It complements — and does **not** duplicate —
+> `REPORT.md` (which is the polished *findings/benchmark* deliverable).
+>
+> - `REPORT.md` = "what we measured and concluded" (tables, meeting-facing).
+> - `ENGINEERING_LOG.md` (this file) = "what we built, what broke, how we fixed it, and the
+>   running benchmark log", in engineering detail and roughly chronological order.
+>
+> **Going forward every code change and every benchmark run gets an entry here** (newest at the
+> bottom of §7 / §8). Keep it honest: measured vs. hypothesized clearly separated, no cherry-picking.
+
+---
+
+## 1. TL;DR — state of the world today (2026-07-20)
+
+- **Capability shipped:** vLLM can now run its **engine(s) + frontend as threads in ONE process**
+  under free-threaded Python — no ZMQ, no worker subprocesses — at **throughput parity** with the
+  stock multi-process (MP) architecture. Requests/outputs cross threads **by reference** instead of
+  being msgpack-serialized over ZMQ.
+- **The FT win that is real & measured:** with a **heavy per-step payload (logprobs=20)** the sharded
+  FT frontend gives a large **streaming-latency** win (Mean ITL ~6×, P99 ITL ~7–13× lower than MP)
+  and, once **CUDA graphs** make the GPU step cheap, a **throughput crossover at high concurrency**
+  (+9.2% req/s at conc 256).
+- **The honest limit:** at the **realistic GRPO payload (logprobs=1)** that throughput crossover
+  **does not survive** — parity-to-slightly-behind — because the light payload never overloads MP's
+  frontend, so there is nothing for FT to relieve. The FT advantage is **payload-scaled AND
+  step-speed-gated**: you need both a fast GPU step and a heavy enough payload.
+- **All source changes are gated (default-OFF) and preserve the stock serial paths byte-for-byte.**
+  Four project patches (`0006`–`0009`) live on top of the build's baseline compat patches.
+- **31/31 correctness tests pass.** Hardware: 2× RTX 2060 (6 GB, Turing sm_75), 64 CPU cores.
+
+---
+
+## 2. The patch stack (actual vLLM source changes)
+
+`third_party/vllm` is gitignored; our source changes are kept as `git format-patch` files in
+`patches/vllm/` and applied by `clone-repos.py` via `git am` in sorted order. Base build =
+vLLM v0.22.1.
+
+| # | Patch | Author | Kind | Footprint |
+|---|---|---|---|---|
+| 0001 | Fix Qwen2-VL image-processor compat | Amineh Dadsetan | pre-existing model compat | — |
+| 0002 | Fix qwen2 missing `tie_word_embeddings` | Amineh Dadsetan | pre-existing model compat | — |
+| 0003 | Include device index in compile-cache paths | Neil Schemenauer | pre-existing build compat | — |
+| 0004 | Fall back to native sampler w/o flashinfer | Neil Schemenauer | pre-existing build compat | — |
+| 0005 | Make `mistral_common` optional | Neil Schemenauer | pre-existing build compat | — |
+| **0006** | **Free-threaded single-process serving** | **SwayamInSync** | **capability (ADD)** | 4 files, +1085/−14 |
+| **0007** | **FT CPU-side serving optimizations** | **SwayamInSync** | **optimization (ADD)** | 5 files, +106/−4 |
+| **0008** | **Per-device CUDA-graph capture scoping** | **SwayamInSync** | **bug FIX** | 3 files, +51/−9 |
+| **0009** | **RequestOutputCollector output r/m/w lock** | **SwayamInSync** | **bug FIX (no-GIL race)** | 1 file, +62/−24 |
+
+Patches **0001–0005 are pre-existing** compat/build fixes (from the base build authors) — listed for
+completeness, **not** part of this project's work. **0006–0009 are this project's work.** The rest of
+this log concerns those four.
+
+### 2.1 Patch 0006 — Free-threaded single-process serving *(the core capability)*
+
+Gated, default-OFF. Adds the machinery that lets engine(s) + frontend live in one FT process.
+
+- **`AsyncInprocClient`** (`VLLM_FT_INPROC=1`, `VLLM_FT_INPROC_ENGINES=M`): runs **M `EngineCore`s in
+  one process**, each on its own **step thread** pinned to `cuda:i`, with **no ZMQ / no subprocess**.
+  PyTorch releases the GIL during CUDA work, so the step threads run truly in parallel with the
+  asyncio frontend loop. Requests and outputs **cross threads by reference** (via
+  `call_soon_threadsafe` + queues). Requests are routed to the **least-loaded engine**.
+  New file: `vllm/v1/engine/async_inproc_client.py` (+550).
+- **`ShardedOutputProcessor`** (`VLLM_FT_FRONTEND_SHARDS=N`, set `N == M`): **N dedicated per-engine
+  frontend threads** each running the *serial* `process_outputs` **off the event loop**, so
+  detokenization + logprob-object building for the two engines runs in parallel instead of being
+  serialized on the single asyncio loop. New file: `vllm/v1/engine/ft_sharded_frontend.py` (+170).
+  **This is the config that produces the logprobs latency win.**
+- **Threaded `process_outputs`** (`VLLM_FT_THREADED_OUTPUT=1`): an *earlier* optional thread-pool
+  variant (see §3.3 — superseded by shards for logprobs, kept for contrast).
+- **Per-thread forward-context TLS patch** (`apply_forward_context_tls_patch`): vLLM's
+  `forward_context` is a **module-global** carrying per-step attention/KV metadata. With multiple
+  engine step threads that global collides across threads → this routes get/set/override through
+  `threading.local()`. **A genuine free-threading correctness fix folded into 0006** (without it,
+  multi-engine in-proc stepping corrupts each other's forward context).
+- `async_llm.py` hooks (+96) select the in-proc client + sharded processor when the flags are set.
+
+### 2.2 Patch 0007 — Three CPU-side FT optimizations *(the extra additions)*
+
+Gated, default-OFF, each independent. See `REPORT.md` Table 6 for measured effect.
+
+| Flag | What it does | Measured on this box |
+|---|---|---|
+| `VLLM_FT_BLOCKING_CUDA_EVENT=1` | Engine step thread **sleeps** (blocking CUDA sync event) instead of **spinning** a core during the async GPU→CPU output copy, cutting CPU contention among FT threads. | *Free/neutral* — tighter variance, slightly better P99 ITL, no regression → the right **default for FT**. Real payoff on faster GPUs where spinning starves the parallel CPU threads. |
+| `VLLM_FT_FILLMASK_THRESHOLD=n` | Lowers xgrammar's structured-output **parallel bitmask-fill** threshold; **honored only when the GIL is actually off** (`sys._is_gil_enabled()==False`), so GIL builds keep serial behavior. | Correct & GIL-safe (validated). Neutral on e2e here; it's the right lever for structured-output-heavy load. |
+| `VLLM_FT_SERIALIZE_SHARDS=n` | Offloads per-SSE-chunk `model_dump_json` response serialization to a thread pool so it runs in parallel under FT instead of on the single event loop. New file `entrypoints/openai/ft_serialize.py`. | Net-neutral-to-slightly-negative at this payload (the `run_in_executor` handoff ~tens of µs cancels the gain). Pure-serialization microbench showed ~2.6× FT-vs-GIL, so it pays off at heavier payloads / faster GPU. Correctly **default-off**. |
+
+### 2.3 Patch 0008 — Per-device CUDA-graph capture scoping *(FIX — see §3.1)*
+### 2.4 Patch 0009 — RequestOutputCollector output lock *(FIX — see §3.2)*
+
+---
+
+## 3. Fixes deep-dive (symptom → root cause → fix → validation)
+
+This is the section that matters most for "what did you actually fix." Four fixes + two
+evidence-based decisions.
+
+### 3.1 🐛 CUDA-graph capture crash under multi-engine in-process (patch 0008)
+
+- **Symptom.** Running **2 in-process engines** with CUDA graphs
+  (`cudagraph_mode=FULL_DECODE_ONLY`) crashed at serve time:
+  `"CUDA graph capturing detected at an inappropriate time"`. With graphs on, the in-proc path was
+  100% HTTP 500; stock MP was fine. This blocked the entire "make the GPU step fast" line of
+  investigation for the in-proc architecture.
+- **Root cause.** vLLM's CUDA-graph bookkeeping **assumes one engine per process.**
+  `CUDAGraphWrapper` / `BreakableCUDAGraphWrapper` keep a **process-global `_all_instances`
+  registry**, and `clear_all_graphs()` wipes **every** instance. So when engine *i* runs its
+  memory-profiling capture, its `clear_all_graphs()` **erased the real graphs engine `<i` had
+  already captured**. At serving, those engines hit an empty graph entry and try an on-the-fly
+  **recapture**, which the (now-disabled) global capture flag rejects → crash.
+- **Fix (gated `VLLM_FT_PERDEVICE_CUDAGRAPH=1`).** Scope the profiling-time capture bookkeeping to
+  the **current engine's device**:
+  - `clear_all_graphs(device=None)` on both wrappers optionally **filters by**
+    `instance.vllm_config.device_config.device`; `device=None` preserves the stock process-wide clear.
+  - `GPUModelRunner.profile_cudagraph_memory` scopes its wrapper collection + clear calls to
+    `self.device`. When the flag is unset the stock single-engine path is **byte-identical**.
+  - Net effect: each engine keeps the graphs it captured → no serving-time recapture is attempted →
+    the global capturing flag is never touched.
+- **Validation.** `inproc2shard` + graphs went from **100% HTTP 500 → 64/64 OK, 0 failed**, at parity
+  with `mp2` in the graph regime; both engines capture on their own `cuda:0`/`cuda:1` (0.18 GiB each).
+  Stock MP path unaffected. (`REPORT.md` Table 8b.) **This unblocked the throughput-crossover
+  experiment** (§7 lp20 sweep).
+
+### 3.2 🐛 No-GIL data race in `RequestOutputCollector` (patch 0009) — *fixed this session*
+
+- **Symptom.** With `inproc2shard` + graphs at **logprobs=1**, the server served cleanly through
+  conc 16, reached a healthy ~37 req/s at conc 32, then a handful of requests failed and the server
+  **died** before conc 64. Traceback:
+  `output_processor.py … self.output.add(...) → AttributeError: 'NoneType' object has no attribute 'add'`.
+- **Root cause — a textbook free-threading race.** `RequestOutputCollector` is a producer/consumer
+  handoff. Under the sharded frontend, `put()` runs on a **frontend worker thread** while
+  `get()`/`get_nowait()` run on the **event-loop thread** (the `generate()` coroutine at
+  `async_llm.py`). With the GIL off they **truly overlap**:
+  1. `put()` checks `self.output` is non-None (True),
+  2. a concurrent `get()` sets `self.output = None`,
+  3. `put()` dereferences `self.output.add(...)` → `None.add` → crash.
+  The prior FT accommodation (`_FT_THREADSAFE_COLLECTOR`) only marshaled the `ready.set()` **event**
+  across threads; it **never made the `self.output` read-modify-write atomic.**
+- **Why lp=1 exposed it but lp=20 didn't.** lp=1's per-step payload is ~20× lighter, so completions
+  stream **~5× faster** → far more `put`/`get` overlap **per second** → the rare interleaving above
+  actually happens. lp=20's slower rate is why the earlier lp20 sweep never tripped it. (Classic
+  "heavier payload accidentally hides a race" situation.)
+- **Fix (gated).** Guard the `self.output` r/m/w in **`put` / `get` / `get_nowait`** with a
+  `threading.Lock`, engaged **only** when `VLLM_FT_FRONTEND_SHARDS>1`. The default asyncio path uses a
+  shared **no-op context manager** (`_NULL_CTX`) → **zero overhead, byte-identical** original behavior.
+  The lock is **never held across an `await`** or across the cross-thread `call_soon_threadsafe`, so
+  it can't deadlock or stall the loop; `_signal_ready()` is called *after* releasing the lock.
+- **Validation.** The exact diagnostic that died at conc 32 now runs **conc 32 → 256 with 0 failures**
+  (25 → 61 req/s clean); the full lp=1 sweep is **28/28 cells 100% successful**; **31/31 tests still
+  pass**; stock MP path untouched. (`REPORT.md` Table 8f.) **This unblocked the lp=1 sweep** (§7).
+
+### 3.3 🔧 Design correction: `inproc2ft` (thread-pool) → `inproc2shard` (dedicated threads)
+
+Not a crash, but a **measured performance bug in an earlier design** that would have led to a wrong
+conclusion.
+
+- **What happened.** The first threaded-frontend design, `VLLM_FT_THREADED_OUTPUT=1` (`inproc2ft`),
+  used a **thread-pool that dispatches per-batch**. On logprobs it **lost** to multi-process
+  (~30 req/s vs ~44), which looked like "FT is bad at logprobs."
+- **Root cause.** Per-batch thread-pool dispatch + **allocator contention** on the shared heap — an
+  implementation artifact, not the FT ceiling.
+- **Fix.** Switch to **`VLLM_FT_FRONTEND_SHARDS=N`**: N **dedicated, long-lived per-engine threads**
+  each running the serial `process_outputs`. This removed the contention and **flipped logprobs from a
+  loss into a large latency win** (Mean ITL ~6× / P99 ITL ~7–13× better). **Takeaway for future work:
+  use `VLLM_FT_FRONTEND_SHARDS` (== #engines) for logprobs, NOT `VLLM_FT_THREADED_OUTPUT`.**
+
+### 3.4 🔧 Intermittent teardown / GPU-pressure race (environmental — mitigated, not a serving defect)
+
+- **Symptom.** Under **rapid back-to-back server launch/teardown** on the memory-tight 6 GB GPUs, the
+  FT in-proc + graphs server occasionally **exited right after first load** (2 of 3 attempts, at
+  differing points). Also a benign `AsyncInprocClient.shutdown never awaited` RuntimeWarning on
+  teardown.
+- **Diagnosis.** A teardown/GPU-pressure race during cleanup while the next session was already
+  loading — **not** a defect in the serving path (graph capture was always correct; a clean standalone
+  launch always worked).
+- **Mitigation (harness, not source).** `run_conc_sweep.sh` now: (a) launches **one long-lived server
+  per (config, mode)**, (b) adds a **`SETTLE`** idle window after health-check, (c) a **per-cell
+  liveness check** before each bench, (d) `SLEEP_BETWEEN` so GPU mem/NCCL fully release.
+  `rerun_ft_graphs.sh` is a standalone clean-launch template. **Measured numbers are all from clean
+  600/600 cells.**
+- **Open candidate:** harden `AsyncInprocClient.shutdown` (await the coroutine / suppress the warning)
+  and the in-proc teardown ordering. Low priority; does not affect measurements.
+
+### 3.5 🧪 Evidence-based NON-change #1: we deliberately did **not** ship `__slots__`/object-pooling
+
+A differential-GIL microbench (`bench_object_churn.py`, `REPORT.md` Table 7) of the **exact per-token
+object graph** (`RequestOutput → [CompletionOutput] → {token_id: Logprob}`) showed:
+- Free-threading parallelizes object **construction ~12× better than the GIL** at 8 threads (the
+  sharded frontend exploits this), **but**
+- `__slots__` / object-pooling gives **~1.0×** (negligible) under FT.
+
+→ So we **did not** add `__slots__`/pooling. The residual FT-vs-MP gap is the **cross-thread handoff +
+single event loop**, *not* object-dict churn. (Documenting the *non*-change so nobody re-litigates it.)
+
+### 3.6 🧪 Evidence-based NON-claim #2: no throughput win where the GPU is the bottleneck
+
+We explicitly **do not** claim a throughput win in eager mode / heavy-GPU-bound regimes. TPOT and
+throughput are at parity there by design (GPU-limited); claiming otherwise would be the "fake" result.
+The win is scoped to (a) streaming latency at heavy payloads always, and (b) throughput only in the
+fast-step + heavy-payload + high-concurrency corner (§7).
+
+---
+
+## 4. Gated flags reference (all default-OFF; serial paths intact when unset)
+
+| Flag | Effect | Patch |
+|---|---|---|
+| `VLLM_FT_INPROC=1` | Engine in-process, no subprocess/ZMQ | 0006 |
+| `VLLM_FT_INPROC_ENGINES=M` | M engines on M GPUs, one process | 0006 |
+| `VLLM_FT_FRONTEND_SHARDS=N` | N dedicated per-engine frontend threads (set `N==M`) — **the logprobs win**; also arms the 0009 collector lock | 0006/0009 |
+| `VLLM_FT_THREADED_OUTPUT=1` | Thread-pool `process_outputs` (superseded by shards for logprobs) | 0006 |
+| `VLLM_FT_BLOCKING_CUDA_EVENT=1` | Step thread sleeps (not spins) during GPU→CPU copy | 0007 |
+| `VLLM_FT_FILLMASK_THRESHOLD=n` | FT structured-output parallel bitmask fill (GIL-off only) | 0007 |
+| `VLLM_FT_SERIALIZE_SHARDS=n` | Offload per-SSE-chunk `model_dump_json` to n threads | 0007 |
+| `VLLM_FT_PERDEVICE_CUDAGRAPH=1` | Per-device CUDA-graph scoping for in-proc multi-engine | 0008 |
+
+Harness knob: `EAGER=0` enables FT-safe CUDA decode graphs (default `EAGER=1` = `--enforce-eager`).
+
+---
+
+## 5. Environment & gotchas (so future runs reproduce)
+
+- **Model:** `HuggingFaceTB/SmolLM2-360M-Instruct`. **vLLM:** v0.22.1 (editable, this build).
+- **Runtime:** CPython **3.14.6t** free-threaded, GIL **off** (verified `sys._is_gil_enabled()==False`),
+  `PYTHON_GIL=0`.
+- **Interpreter:** `/work/vllm-ft-build/.venv/bin/python` — **`python` is NOT on PATH; always use the
+  full venv path.** `HF_HOME=/work/vllm-ft-build/cache`.
+- **GPUs:** 2× RTX 2060 (6 GB, Turing sm_75), 64 CPU cores.
+- **Patches:** `third_party/vllm` is **gitignored**; edit the source, then
+  `git format-patch` → `patches/vllm/000N-*.patch`; `clone-repos.py` re-applies via `git am` in order.
+  Author for our patches: **SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>**.
+- **GPU cleanup:** kill by **explicit literal numeric PID** (`kill 12345`). Verify `nvidia-smi` shows
+  `0 MiB` on both after each run.
+- **`bc`** is required by the sweep's `gpu_used()` helper; it was missing in the devbox and is now
+  installed (without it, teardown spins the full timeout each cycle).
+- **Log reading:** bench output is block-buffered through `grep` → read the raw tee'd `.out` files.
+  FT noise filter: `grep -viE 'RuntimeWarning|has been enabled|PYTHON_GIL|-Xgil|Unknown vLLM env'`.
+  `VLLM_FT_PERDEVICE_CUDAGRAPH=1` prints a benign "Unknown vLLM environment variable" warning but works.
+
+---
+
+## 6. Tests
+
+`profiling/tests/` — **31 tests, all passing.** Run with:
+
+```bash
+HF_HOME=/work/vllm-ft-build/cache PYTHON_GIL=0 /work/vllm-ft-build/.venv/bin/python -m pytest tests/ -q
+```
+
+Coverage: `test_async_inproc_client.py`, `test_ft_sharded_frontend.py`, `test_threaded_outproc.py`,
+`test_ft_serialize.py`, `test_online_load.py`, `test_frontend_gil_bench.py`, `test_certify.py`.
+
+---
+
+## 7. Benchmark results log (dated; newest at bottom)
+
+Key measured results, with the operating point so they're not misread. Full detail + method live in
+`REPORT.md` (table refs given). All FT numbers are `inproc2shard`; MP is stock DP=2 (`mp2`).
+
+**2026-07-08/09 — Stage & first end-to-end (eager, conc 256, 2× RTX 2060):**
+- `process_outputs` isolated microbench: FT stage **1.3–2.48×** vs GIL (Table 1).
+- lp=20 e2e: **throughput parity** (~43–45 req/s, GPU-bound) but **Mean ITL ~5.5–6× / P99 ITL ~7–13×
+  lower** than MP — the streaming-latency win (Table 3). Frontend-count-matched MP still loses ~5.8×
+  (Table 3b) → not a "2 threads vs 1" artifact; it's MP's per-step msgpack+ZMQ of the payload.
+- Payload sweep (Table 3d): **lp=0 / lp=1 → no ITL win** (MP keeps up); **lp=20 → big win.**
+  ⇒ the FT frontend edge is **payload-scaled.**
+
+**2026-07-09/– — CPU-side levers (Table 6):** blocking CUDA event = free/neutral (good FT default);
+fill-mask & serialize-shards = correct but net-neutral here (right for heavier/faster regimes).
+
+**2026-07-– — Object-churn differential-GIL microbench (Table 7):** FT object construction **~12×**
+> GIL at 8 threads; `__slots__`/pool **~1.0×** ⇒ not shipped (§3.5).
+
+**2026-07-– — CUDA-graph step speedup (Table 8):** at low conc (launch-bound), graphs cut the GPU step
+**~3.4×/3.6×** — proves a large hidden CPU launch overhead exists and a fast step is reachable.
+`inproc2shard` runs graphs via **patch 0008** (§3.1).
+
+**2026-07-– — lp=20 concurrency sweep, graphs vs eager (Table 8d; warm long-lived server, 2 reps,
+all cells clean):**
+
+| conc | eager FT/MP | graphs FT/MP |
+|---|---|---|
+| 1 | 0.96 | 1.00 |
+| 8 | 0.81 | 1.00 |
+| 16 | 0.82 | 0.98 |
+| 32 | 0.74 | 0.92 |
+| 64 | 0.82 | 0.97 |
+| 128 | 0.93 | **1.03** |
+| 256 | 0.95 | **1.09** (49.8 vs 45.6 req/s, −11% TPOT) |
+
+⇒ **Eager: FT loses everywhere. Graphs: FT wins at high conc — the first throughput crossover.**
+Mechanism: graphs make the step cheap → the CPU frontend becomes the critical path → MP's Mean ITL
+blows up (53.7→234.7 ms from conc 64) while FT stays flat (13.7→43.3 ms).
+
+**2026-07-20 — lp=1 (realistic GRPO) concurrency sweep, graphs only (Table 8e; 2 reps, 28/28 cells
+clean). Required fixing patch 0009 first (§3.2):**
+
+| conc | graphs FT/MP req/s | MP Mean ITL | FT Mean ITL |
+|---|---|---|---|
+| 1 | 1.00 | 3.8 | 3.7 |
+| 8 | 1.00 | 4.8 | 4.7 |
+| 16 | 1.01 | 5.8 | 5.6 |
+| 32 | 0.95 | 8.0 | 7.9 |
+| 64 | 0.98 | 12.6 | 12.2 |
+| 128 | 0.98 | 20.1 | 20.1 |
+| 256 | 0.99 | 34.3 | 33.9 |
+
+⇒ **No crossover at lp=1.** Parity at low conc, FT ~1–5% behind mid-high. **MP's ITL never blows up**
+(identical to FT) because the light payload lets MP's frontend keep pace → nothing for FT to relieve.
+**Conclusion:** the crossover needs **BOTH** a fast step (graphs) **AND** a heavy payload (lp=20); on
+this GPU, lp=1 has only the first. Would need a heavier payload (top-k logprobs, bigger vocab/batch) or
+an even faster GPU. (Refines Table 3d's hypothesis rather than confirming it.)
+
+---
+
+## 8. Chronological journey (condensed narrative)
+
+1. **Audit of the inherited repo** (`nascheme/vllm_ft_bench`). Verdict: the free-threaded build & the
+   "multiple engines in one process, ~parity" claim were *directionally* sound, but the MD write-ups
+   were AI-generated and untrustworthy in detail → decided to re-derive everything with a
+   **profiling-first, evidence-first** method and honest measurement.
+2. **Native FT build in the devbox** (Python 3.14.6t, GIL off) instead of docker-in-docker.
+3. **Phase 2 — frontend differential-GIL microbench:** isolated proof the detok/logprob-build **stage**
+   parallelizes under FT (1.3–2.48×).
+4. **Phase 3 — online harness** built + smoke-validated; switched to the **official `vllm bench serve`**
+   after the user (correctly) flagged that hand-rolled numbers weren't trustworthy.
+5. **Keystone — `AsyncInprocClient`:** async EngineCore in-process, no subprocess. Then **multi-engine
+   in-process (DP=2, 2 GPUs, 1 process)** with per-thread forward-context TLS fix.
+6. **Logprobs experiment + the `inproc2ft`→`inproc2shard` correction** (§3.3): dedicated per-engine
+   frontend threads turned logprobs from a loss into a large latency win.
+7. **Three gated CPU-side levers** (patch 0007) + **object-churn proof** (Table 7, the deliberate
+   *non*-change).
+8. **CUDA-graph line:** hit the per-engine capture crash → **patch 0008 fix** (§3.1) → measured the
+   **lp=20 throughput crossover** (Table 8d), committed.
+9. **lp=1 line (this session):** launching the realistic-GRPO sweep surfaced a **genuine no-GIL data
+   race** → **patch 0009 fix** (§3.2) → clean lp=1 sweep → **crossover does NOT survive at lp=1**
+   (Table 8e). Documented, committed, and this log written.
+
+---
+
+## 9. Open threads / candidates (for the next discussions)
+
+- **Push branch:** `ft-inproc-serving` is several commits ahead of origin, not pushed (held for user).
+- **Harden in-proc teardown** (`AsyncInprocClient.shutdown never awaited`) — §3.4, low priority.
+- **Where the win could still appear at lp=1 on *this* box:** heavier effective payload (top-k
+  logprobs, larger vocab/batch), or profiling the frontend to shrink the cross-thread handoff /
+  single-event-loop cost (the identified residual gap, Table 7 / §3.5).
+- **Hardware ask:** on a GPU that does big batches fast (H100/B200) the fast-step regime extends to far
+  higher throughput, so the same mechanism should yield a larger crossover spanning more concurrency
+  and reaching lighter payloads.
