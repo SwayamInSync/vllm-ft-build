@@ -1,0 +1,143 @@
+From bbc859197c83f4d828985cbea7407cc725df5de8 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 20 Jul 2026 13:42:02 +0530
+Subject: [PATCH] Free-threaded per-device CUDA-graph capture scoping (gated,
+ default-off)
+
+Running multiple in-process EngineCores under free-threading with CUDA
+graphs (cudagraph_mode=FULL_DECODE_ONLY) crashed at serve time with
+"CUDA graph capturing detected at an inappropriate time". The CUDA-graph
+capture bookkeeping assumes one engine per process: CUDAGraphWrapper and
+BreakableCUDAGraphWrapper keep a process-global _all_instances registry
+and clear_all_graphs() wipes every instance. When engine i runs its
+memory-profiling capture, its clear_all_graphs() erases the real graphs
+engine <i already captured; at serving those engines hit an empty entry
+and attempt an on-the-fly recapture, which the (now-disabled) global
+capture flag rejects.
+
+Scope the profiling-time capture bookkeeping to the current engine's
+device so building engine i no longer touches another engine's graphs:
+
+- clear_all_graphs(device=None) on both wrappers optionally filters by
+  instance.vllm_config.device_config.device; default None preserves the
+  stock process-wide clear.
+
+- GPUModelRunner.profile_cudagraph_memory scopes its wrapper collection
+  and clear calls to self.device, gated by VLLM_FT_PERDEVICE_CUDAGRAPH so
+  the stock single-engine path is byte-identical when the flag is unset.
+
+With the flag set, each engine keeps the graphs it captured, so no
+serving-time recapture is attempted and the global capturing flag is
+never touched. Serial and stock paths are preserved when the flag is
+unset.
+---
+ vllm/compilation/breakable_cudagraph.py |  9 ++++++-
+ vllm/compilation/cuda_graph.py          | 16 +++++++++--
+ vllm/v1/worker/gpu_model_runner.py      | 35 ++++++++++++++++++++-----
+ 3 files changed, 51 insertions(+), 9 deletions(-)
+
+diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
+index 6da3ec717..c63122e3b 100644
+--- a/vllm/compilation/breakable_cudagraph.py
++++ b/vllm/compilation/breakable_cudagraph.py
+@@ -261,8 +261,15 @@ class BreakableCUDAGraphWrapper:
+     )
+ 
+     @classmethod
+-    def clear_all_graphs(cls) -> None:
++    def clear_all_graphs(cls, device: Any = None) -> None:
++        # See CUDAGraphWrapper.clear_all_graphs: ``device`` scopes the clear to
++        # one engine's device for free-threaded in-process multi-engine serving.
+         for instance in list(cls._all_instances):
++            if (
++                device is not None
++                and instance.vllm_config.device_config.device != device
++            ):
++                continue
+             instance.clear_graphs()
+ 
+     def __init__(
+diff --git a/vllm/compilation/cuda_graph.py b/vllm/compilation/cuda_graph.py
+index b63d86199..3ab3eaaac 100644
+--- a/vllm/compilation/cuda_graph.py
++++ b/vllm/compilation/cuda_graph.py
+@@ -170,9 +170,21 @@ class CUDAGraphWrapper:
+     _all_instances: ClassVar[weakref.WeakSet["CUDAGraphWrapper"]] = weakref.WeakSet()
+ 
+     @classmethod
+-    def clear_all_graphs(cls) -> None:
+-        """Clear captured graphs from all CUDAGraphWrapper instances."""
++    def clear_all_graphs(cls, device: Any = None) -> None:
++        """Clear captured graphs from all CUDAGraphWrapper instances.
++
++        If ``device`` is not None, only clear instances bound to that device.
++        Free-threaded in-process multi-engine serving builds several engines
++        (each on its own ``cuda:i``) in ONE process; a per-engine capture must
++        not wipe the graphs another engine already captured. Default (None)
++        keeps the stock single-process behavior of clearing everything.
++        """
+         for instance in list(cls._all_instances):
++            if (
++                device is not None
++                and instance.vllm_config.device_config.device != device
++            ):
++                continue
+             instance.clear_graphs()
+ 
+     def __init__(
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 4234303be..d90afe6c5 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -6309,8 +6309,30 @@ class GPUModelRunner(
+         # Use a temporary pool for profiling to avoid fragmentation in the main pool.
+         profiling_pool = current_platform.graph_pool_handle()
+         original_pools: dict[int, Any] = {}
+-        all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
+-            BreakableCUDAGraphWrapper._all_instances
++        # Free-threaded in-process multi-engine serving builds several engines
++        # (each pinned to its own cuda:i) in ONE process. CUDA-graph capture
++        # bookkeeping (_all_instances / clear_all_graphs) is process-global and
++        # single-engine-assumed, so building engine i would clear the graphs
++        # engine <i already captured. Scope the bookkeeping to THIS engine's
++        # device. Gated; default None keeps stock process-wide behavior.
++        _ft_cg_dev = (
++            self.device
++            if os.environ.get("VLLM_FT_PERDEVICE_CUDAGRAPH") == "1"
++            else None
++        )
++
++        def _ft_scope_wrappers(wrappers: list[Any]) -> list[Any]:
++            if _ft_cg_dev is None:
++                return wrappers
++            return [
++                w
++                for w in wrappers
++                if w.vllm_config.device_config.device == _ft_cg_dev
++            ]
++
++        all_wrappers = _ft_scope_wrappers(
++            list(CUDAGraphWrapper._all_instances)
++            + list(BreakableCUDAGraphWrapper._all_instances)
+         )
+         for instance in all_wrappers:
+             original_pools[id(instance)] = instance.graph_pool
+@@ -6362,10 +6384,11 @@ class GPUModelRunner(
+                 )
+ 
+         set_cudagraph_capturing_enabled(False)
+-        CUDAGraphWrapper.clear_all_graphs()
+-        BreakableCUDAGraphWrapper.clear_all_graphs()
+-        all_wrappers = list(CUDAGraphWrapper._all_instances) + list(
+-            BreakableCUDAGraphWrapper._all_instances
++        CUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
++        BreakableCUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
++        all_wrappers = _ft_scope_wrappers(
++            list(CUDAGraphWrapper._all_instances)
++            + list(BreakableCUDAGraphWrapper._all_instances)
+         )
+         for instance in all_wrappers:
+             if id(instance) in original_pools:
+-- 
+2.43.0
+

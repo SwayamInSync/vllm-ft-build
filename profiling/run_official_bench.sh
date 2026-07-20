@@ -18,6 +18,16 @@ CONC="${CONC:-256}"
 IN_LEN="${IN_LEN:-128}"
 OUT_LEN="${OUT_LEN:-96}"
 LOGPROBS="${LOGPROBS:-0}"
+# EAGER=1 (default) keeps --enforce-eager (no CUDA graphs) as in all prior runs.
+# EAGER=0 -> CUDA graphs ON for the decode path WITHOUT torch.compile/inductor
+# (mode=none is FT-safe; FULL_DECODE_ONLY captures the per-token decode step).
+# This raises the GPU-step ceiling to test the frontend-crossover hypothesis.
+EAGER="${EAGER:-1}"
+if [ "$EAGER" = "1" ]; then
+    EAGER_FLAG="--enforce-eager"
+else
+    EAGER_FLAG="-cc.mode=none -cc.cudagraph_mode=FULL_DECODE_ONLY"
+fi
 
 wait_health() { for _ in $(seq 1 150); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 wait_gpu_free() { for _ in $(seq 1 40); do local m; m=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | paste -sd+ | bc 2>/dev/null || echo 9999); [ "${m:-9999}" -lt 400 ] 2>/dev/null && return 0; sleep 2; done; }
@@ -28,13 +38,13 @@ launch() {
         mp2)
             env -u VIRTUAL_ENV PYTHON_GIL=0 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --data-parallel-size 2 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         mp2api4)
             env -u VIRTUAL_ENV PYTHON_GIL=0 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --data-parallel-size 2 --api-server-count 4 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
@@ -43,23 +53,23 @@ launch() {
             # processes, so MP also gets 2 frontends like inproc2shard's 2 threads.
             env -u VIRTUAL_ENV PYTHON_GIL=0 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --data-parallel-size 2 --api-server-count 2 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2)
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2ft)
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 VLLM_FT_THREADED_OUTPUT=1 VLLM_FT_OUTPUT_THREADS=8 VLLM_FT_OUTPUT_MIN_BATCH=8 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2shard)
@@ -67,40 +77,40 @@ launch() {
             # threads (sharded), NO thread-pool. Offloads detok/logprob-build
             # off the single event loop -> the config that should win when the
             # event loop saturates (logprobs).
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 VLLM_FT_FRONTEND_SHARDS=2 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2shard_blk)
             # inproc2shard + blocking CUDA sync event: engine step-threads sleep
             # (instead of spinning a core) while their GPU->CPU copy runs.
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_BLOCKING_CUDA_EVENT=1 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2shard_ser)
             # inproc2shard + offload per-chunk SSE model_dump_json to a thread
             # pool (parallel serialization under FT, matters with logprobs).
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_SERIALIZE_SHARDS=4 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
         inproc2shard_all)
             # inproc2shard + both new levers together.
-            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 \
+            env -u VIRTUAL_ENV PYTHON_GIL=0 VLLM_FT_INPROC=1 VLLM_FT_INPROC_ENGINES=2 VLLM_FT_PERDEVICE_CUDAGRAPH=1 \
                 VLLM_FT_FRONTEND_SHARDS=2 VLLM_FT_BLOCKING_CUDA_EVENT=1 VLLM_FT_SERIALIZE_SHARDS=4 \
                 CUDA_VISIBLE_DEVICES=0,1 HF_HOME="$HF_HOME" \
                 "$VENV_PY" -m vllm.entrypoints.openai.api_server --model "$MODEL" --port "$PORT" \
-                --enforce-eager --max-model-len 2048 --gpu-memory-utilization 0.5 \
+                ${EAGER_FLAG} --max-model-len 2048 --gpu-memory-utilization 0.5 \
                 --no-enable-log-requests --disable-log-stats \
                 >"$LOGDIR/bench_${cfg}_server.log" 2>&1 & echo $! ;;
     esac
