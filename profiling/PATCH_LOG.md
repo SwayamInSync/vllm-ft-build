@@ -142,7 +142,6 @@ All versions equal stock's, except `tokenizers`.
 | R14 | **Garbage collection can freeze the server for seconds** at very high request rates. FT only | first to fix |
 | R15 | The first output token of a long prompt decodes the whole prompt again, about 30 ms at 100K tokens. Stock 0.22.1 has it too, and vLLM 0.35.0 has fixed it | port upstream's fix |
 | R18 | One thread prepares all pictures of an API thread, and memory faults slow it down with large pictures | several threads |
-| R34 | The fork's "editable" install costs it 3 to 4% in one case | `repro/build_ft.sh` now installs it as a normal package, to be measured on the next H200 run |
 | R11 | API threads slow each other down on shared objects, more than FT-17 covers | part 2, in CPython |
 | P2-0 | Eager mode is 13–18% behind stock | part 2, mostly PyTorch and CPython |
 
