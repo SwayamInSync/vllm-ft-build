@@ -29,7 +29,11 @@ def relax_transformers_tokenizers_pin():
     new = '"tokenizers": "tokenizers>=0.22.0,<0.24"'
     text = table.read_text()
     if old in text:
-        table.write_text(text.replace(old, new))
+        # Replace the file, never edit it in place: uv hard-links installed files to its cache, so an edit would
+        # reach every other environment on the machine, stock vLLM's included.
+        fixed = table.with_suffix(".new")
+        fixed.write_text(text.replace(old, new))
+        fixed.replace(table)
         print(f"Patched transformers tokenizers pin in {table}")
     elif new in text:
         print("transformers tokenizers pin already patched")
