@@ -14,7 +14,7 @@ export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}; export CUDA_PATH=$CUDA_HOME PATH
 need nvcc "install the CUDA 13 toolkit or set CUDA_HOME"
 need cargo "see https://rustup.rs/"
 for t in git curl patch gcc g++ pkg-config; do need $t "install it from your distribution"; done
-[ -e /usr/include/numa.h ] || { echo "numa.h is missing: install libnuma-dev"; exit 1; }
+for h in numa.h:libnuma-dev zlib.h:zlib1g-dev; do [ -e "/usr/include/${h%%:*}" ] || { echo "${h%%:*} is missing: install ${h##*:}"; exit 1; }; done
 
 # FlashAttention and FlashMLA are compiled for these GPU types. Default: the GPUs in this machine.
 export TORCH_CUDA_ARCH_LIST=${TORCH_CUDA_ARCH_LIST:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | sort -u | paste -sd';')}

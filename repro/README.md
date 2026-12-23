@@ -16,7 +16,7 @@ What each of the 52 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_
 - Linux on x86-64 with one or more NVIDIA GPUs. An H200 or another GPU with FlashAttention support for benchmarks, any recent one for the checks.
 - The CUDA 13.1 toolkit, the version these builds were tested with. NVIDIA's package `cuda-toolkit-13-1` installs it next to other versions; then set `CUDA_HOME=/usr/local/cuda-13.1`. The default is `/usr/local/cuda`.
 - [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs/). uv downloads both Pythons.
-- `apt-get install -y git curl patch build-essential pkg-config libnuma-dev ccache`. ccache is optional.
+- `apt-get install -y git curl patch build-essential pkg-config libnuma-dev zlib1g-dev ccache`. ccache is optional.
 - About 45 GB of free disk while building, and 8 GB of memory per compile job. The number of jobs is chosen from the memory.
 
 ## 2. Build
