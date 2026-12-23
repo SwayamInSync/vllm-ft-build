@@ -59,7 +59,9 @@ def config(name):
     if h1: env["VLLM_FT_PREHASH_THREADS"] = "h1"  # one per engine, filled in by serve_cmd
     if no_h: env["VLLM_FT_PREHASH_THREADS"] = "0"
     if no_m: env["VLLM_FT_MODEL_THREAD"] = "0"
-    return (STOCK if kind == "P" else FT), env, args
+    py = STOCK if kind == "P" else FT
+    env["PATH"] = f"{Path(py).parent}:{os.environ['PATH']}"  # as in an activated environment, on both sides: FlashInfer calls ninja, which is in there
+    return py, env, args
 
 
 def base_env(gpus):

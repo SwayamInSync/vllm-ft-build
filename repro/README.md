@@ -68,7 +68,7 @@ On a small GPU use `--models 360M --kv-gb 2` and `--blocks L1`. Qwen3-0.6B does 
 ## 5. Run a server
 
 ```bash
-PYTHON_GIL=0 VLLM_USE_DEEP_GEMM=0 FLASHINFER_WORKSPACE_BASE=$PWD/env/ft/fi-workspace env/ft/.venv/bin/vllm serve Qwen/Qwen3-0.6B
+source env/ft/.venv/bin/activate && PYTHON_GIL=0 VLLM_USE_DEEP_GEMM=0 FLASHINFER_WORKSPACE_BASE=$PWD/env/ft/fi-workspace vllm serve Qwen/Qwen3-0.6B
 ```
 
 The normal vLLM options apply. `--data-parallel-size` sets the number of GPUs and `--api-server-count` the number of API threads. DeepGEMM is switched off because its module turns the GIL on; only FP8 and DeepSeek models use it.
