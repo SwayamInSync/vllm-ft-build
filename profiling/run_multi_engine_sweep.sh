@@ -16,12 +16,13 @@
 # question: with 2 engines funnelling into one frontend, does the free-threaded
 # single-process stack match/beat multi-process, and does threading the frontend
 # help once it carries the aggregate 2-engine load?
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export PROF_ROOT="$HERE"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 LOGDIR="$HERE/logs"; mkdir -p "$LOGDIR"
 
 MODEL="${MODEL:-HuggingFaceTB/SmolLM2-360M-Instruct}"

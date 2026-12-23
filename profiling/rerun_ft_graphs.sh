@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Standalone clean launch of inproc2shard+graphs, settle, then sweep all concs
 # against the ONE server, checking liveness between cells. Writes rep1 files.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$HERE/logs/concsweep"; mkdir -p "$OUT"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 MODEL="HuggingFaceTB/SmolLM2-360M-Instruct"
 PORT=8611
 LOGPROBS=20

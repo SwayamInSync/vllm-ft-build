@@ -1,10 +1,11 @@
 """Tests for the free-threaded per-thread tokenizer option in tokenizers/hf.py.
 
 The stock ``maybe_make_thread_pool`` routes every public tokenizer call through a
-shared ``queue.Queue`` (a blocking ``get_nowait``/``put`` pair per call).
-Profiling the FT frontend showed that pool ``put`` as the single hottest raw
-line on the shard threads. ``VLLM_FT_TOKENIZER_THREADLOCAL=1`` gives each calling
-thread its own private tokenizer copy, eliminating the shared-queue traffic.
+shared ``queue.Queue``. Its unbounded ``put`` cannot block on capacity, but it
+still takes the queue mutex and notifies a waiter on every call. Profiling the
+FT frontend showed that ``put`` as the single hottest raw line on the shard
+threads. ``VLLM_FT_TOKENIZER_THREADLOCAL=1`` gives each calling thread its own
+private tokenizer copy, eliminating the shared-queue traffic.
 
 These tests assert (a) the option is off by default and the shared pool is used,
 (b) with the option on decode is correct and never touches the shared queue, and
@@ -16,7 +17,7 @@ import threading
 
 import pytest
 
-os.environ.setdefault("HF_HOME", "/work/vllm-ft-build/cache")
+os.environ.setdefault("HF_HOME", str(__import__("pathlib").Path(__file__).resolve().parents[2] / "cache"))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 _TEXT = "Hello world, this is a test of detokenization under threads."

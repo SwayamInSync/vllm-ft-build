@@ -8,11 +8,12 @@
 #
 # Runs in the foreground; Ctrl-C or kill to stop. Readiness can be polled on
 # GET /health. Intended to be driven by run_online_sweep.sh.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 export PYTHON_GIL="${PYTHON_GIL:-0}"
 # EngineCore in-process so the frontend + engine share one process (the whole
 # point: this is where free-threading can let the frontend fan across cores).
@@ -26,7 +27,7 @@ export CUDA_VISIBLE_DEVICES="$GPU"
 # Record the runtime certificate for this GIL setting.
 env -u VIRTUAL_ENV "$VENV_PY" - <<'PY'
 import sys, os
-sys.path.insert(0, os.environ.get("PROF_ROOT", "/work/vllm-ft-build/profiling"))
+sys.path.insert(0, os.environ.get("PROF_ROOT", "$BUILD_REPO/profiling"))
 from vllm_ft_profiling.certify import certify_runtime
 print("SERVER_RUNTIME", certify_runtime().as_kv(), flush=True)
 PY

@@ -8,10 +8,11 @@
 #
 # The profiled window is deliberately BOUNDED (small NUM_PROMPTS) so the trace
 # stays analyzable in Perfetto instead of ballooning to GBs.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 MODEL="${MODEL:-HuggingFaceTB/SmolLM2-360M-Instruct}"
 
 CFG="${CFG:-inproc2shard}"        # inproc2shard | mp2

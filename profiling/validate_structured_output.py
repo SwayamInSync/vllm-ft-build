@@ -12,8 +12,8 @@ asserts, without making any end-to-end performance claim:
 Run in-process (so the monkeypatched call counter is visible) and GIL-off:
 
     PYTHON_GIL=0 VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_FT_FILLMASK_THRESHOLD=8 \
-        CUDA_VISIBLE_DEVICES=0 HF_HOME=/work/vllm-ft-build/cache \
-        /work/vllm-ft-build/.venv/bin/python profiling/validate_structured_output.py
+        CUDA_VISIBLE_DEVICES=0 HF_HOME=cache \
+        .venv/bin/python profiling/validate_structured_output.py
 
 GIL-safety check (flag must be ignored -> serial path, 0 parallel submits):
 
@@ -29,7 +29,7 @@ import sys
 os.environ.setdefault("VLLM_FT_FILLMASK_THRESHOLD", "8")
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
-os.environ.setdefault("HF_HOME", "/work/vllm-ft-build/cache")
+os.environ.setdefault("HF_HOME", str(__import__("pathlib").Path(__file__).resolve().parents[1] / "cache"))
 
 MODEL = os.environ.get("MODEL", "HuggingFaceTB/SmolLM2-360M-Instruct")
 N = int(os.environ.get("N", "12"))  # must exceed the threshold to force parallel

@@ -11,11 +11,12 @@
 #   ./run_frontend_sweep.sh                 # default sizes
 #   FAST_ONLY=1 ./run_frontend_sweep.sh     # skip the slow pure-Python path
 #
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 LOGDIR="$HERE/logs"
 mkdir -p "$LOGDIR"
 
@@ -32,7 +33,7 @@ run_one() {
     local expect="off"; [ "$gil" = "1" ] && expect="on"
     local log="$LOGDIR/${workload}_gil${gil}.log"
     echo "=== $workload  PYTHON_GIL=$gil  seqs=$seqs gen=$gen -> $log"
-    # env -u VIRTUAL_ENV: the devbox inherits VIRTUAL_ENV=/work/.venv (py3.12);
+    # env -u VIRTUAL_ENV: the devbox inherits VIRTUAL_ENV=.venv (py3.12);
     # strip it so we use the 3.14t build.
     PYTHON_GIL=$gil env -u VIRTUAL_ENV "$VENV_PY" "$HERE/frontend_gil_bench.py" \
         --workload "$workload" --num-seqs "$seqs" --gen-len "$gen" \

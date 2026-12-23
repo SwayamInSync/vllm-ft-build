@@ -3,11 +3,12 @@
 # lp20 throughput win. Interleave off and tok launches across 2 rounds; if both
 # off-rounds land ~baseline and both tok-rounds land high regardless of order,
 # the win is real (not monotonic warm-up).
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VENV_PY=/work/vllm-ft-build/.venv/bin/python
+VENV_PY=$BUILD_REPO/.venv/bin/python
 MODEL=HuggingFaceTB/SmolLM2-360M-Instruct
-export HF_HOME=/work/vllm-ft-build/cache
+export HF_HOME=$BUILD_REPO/cache
 PORT=8034
 LOGDIR="$HERE/logs/confirm_tok"; mkdir -p "$LOGDIR"
 CSV="$HERE/results/confirm_tok_lp20.csv"; mkdir -p "$HERE/results"

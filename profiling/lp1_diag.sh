@@ -2,11 +2,12 @@
 # DIAGNOSTIC: reproduce & characterize the FT in-proc + graphs degradation at
 # lp1. Fresh standalone server, ramp concurrency, print req/s + server liveness
 # after each cell, and dump server-log tail if throughput collapses.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$HERE/logs/lp1_diag"; mkdir -p "$OUT"
-VENV_PY="/work/vllm-ft-build/.venv/bin/python"
-export HF_HOME="/work/vllm-ft-build/cache"
+VENV_PY="$BUILD_REPO/.venv/bin/python"
+export HF_HOME="$BUILD_REPO/cache"
 MODEL="HuggingFaceTB/SmolLM2-360M-Instruct"
 PORT=8622
 SLOG="$OUT/server.log"

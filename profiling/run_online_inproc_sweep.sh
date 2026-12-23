@@ -12,12 +12,13 @@
 #                                   -> in-process engine + threaded process_outputs
 #
 # Any uplift of inproc / inproc+ft over mp is the free-threading serving win.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 export PROF_ROOT="$HERE"
-VENV_PY="${VENV_PY:-/work/vllm-ft-build/.venv/bin/python}"
-export HF_HOME="${HF_HOME:-/work/vllm-ft-build/cache}"
+VENV_PY="${VENV_PY:-$BUILD_REPO/.venv/bin/python}"
+export HF_HOME="${HF_HOME:-$BUILD_REPO/cache}"
 LOGDIR="$HERE/logs"
 mkdir -p "$LOGDIR"
 

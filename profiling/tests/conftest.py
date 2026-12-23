@@ -8,4 +8,4 @@ if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 # Use the build's HF cache so the tokenizer is found offline if present.
-os.environ.setdefault("HF_HOME", "/work/vllm-ft-build/cache")
+os.environ.setdefault("HF_HOME", str(__import__("pathlib").Path(__file__).resolve().parents[2] / "cache"))

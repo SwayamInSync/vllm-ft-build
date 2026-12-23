@@ -2,11 +2,12 @@
 # Correctness A/B: FT inproc2shard + graphs, logprobs. Launch with the new
 # offload/threadlocal flags OFF (baseline) then ON, reconstruct completions +
 # logprobs via the streaming client, and diff. Greedy => must be byte-identical.
+BUILD_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 set -u
-cd /work/vllm-ft-build
-VENV_PY=/work/vllm-ft-build/.venv/bin/python
+cd $BUILD_REPO
+VENV_PY=$BUILD_REPO/.venv/bin/python
 MODEL=HuggingFaceTB/SmolLM2-360M-Instruct
-HF_HOME=/work/vllm-ft-build/cache
+HF_HOME=$BUILD_REPO/cache
 PORT=8412
 OUT=/tmp/ft_equiv
 mkdir -p "$OUT"
