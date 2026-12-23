@@ -5,6 +5,20 @@ configuration and is not officially supported.  You may encounter bugs or
 instability.  Also, this build does not support all of the models and options
 that the official vLLM package supports.  Use with caution.*
 
+## Start here: vllm-ft against stock
+
+**[`repro/README.md`](repro/README.md) builds, tests and benchmarks vllm-ft**, vLLM 0.22.1 with its API servers and engines as threads of one free-threaded process. It installs stock vLLM and the fork side by side at the same package versions. All vllm-ft results come from that build.
+
+| Folder | What is in it |
+|---|---|
+| [`repro/`](repro/) | Build and test scripts for both sides |
+| [`patches/`](patches/) | The fork as 52 patches, one per commit, and the patches to its dependencies |
+| [`profiling/PATCH_LOG.md`](profiling/PATCH_LOG.md) | What each patch does, and why |
+| [`profiling/scout/`](profiling/scout/), [`profiling/checks/`](profiling/checks/) | The benchmark with its fairness rules, and checks of server features against stock |
+| other files in `profiling/` | Experiments from July and August 2026. `REPORT.md` says which of their conclusions were withdrawn |
+
+The rest of this page describes the original build by Neil Schemenauer: Docker images and a host build with PyTorch for CUDA 12.8, ROCm or CPU. It applies the same vLLM patches, but it leaves out FlashInfer and other optional packages, and it has not been tested with patches 0006 to 0052.
+
 ## Introduction
 
 This repository contains scripts and helper tooling to build vLLM against the
