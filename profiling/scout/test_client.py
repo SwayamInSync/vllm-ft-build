@@ -11,7 +11,7 @@ def mock(port, *args):
         except OSError: time.sleep(.05)
 def dump(port): return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/dump").read())
 def run(port, *args, rc=0):
-    r = sp.run([PY, "lcclient.py", "--port", str(port), "--model", "m", *map(str, args)], capture_output=True, text=True)
+    r = sp.run([PY, "lcclient.py", "--port", str(port), "--model", "m", "--arrive", "0", *map(str, args)], capture_output=True, text=True)
     assert r.returncode == rc, (r.returncode, r.stdout[-500:], r.stderr[-1500:]); return json.loads(r.stdout) if r.stdout else r.stderr
 m = [mock(8191, 50, 10), mock(8192, 50, 10, 10, 300)]
 try:
@@ -28,6 +28,9 @@ try:
         check(f"procs={procs} 160 requests, warm-up on engines 0 and 1 twice", len(s["seen"]) == 164 and [x[0] for x in s["seen"][:4]] == ["0", "1", "0", "1"], len(s["seen"]))
         check(f"procs={procs} prompt length and hit rate", d["prompt_tokens"] == [1050, 1050] and near(d["hit_rate"], 1024 / 1050, .001), (d["prompt_tokens"], d["hit_rate"]))
     check("the same prompts for 1 and 4 processes, all different", seen[0] == seen[1] and len(set(seen[0])) == 160, len(set(seen[0])))
+    for procs in (1, 4):
+        d = run(8191, *base, "--procs", procs, "--arrive", .8); s = dump(8191)
+        check(f"procs={procs}: 8 users arrive over 0.8 s, the rate is taken once all are there", near(d["req_s"], 8 / .15, 3) and near(d["out_tok_s"], 8 / .15 * 11, 35) and d["whole"]["req_s"] < 8 / .15 - 4 and s["peak"] == 8 and sorted(x[1] for x in s["seen"][-160:]) == seen[0], (d["req_s"], d["whole"], s["peak"]))
     dump(8191); got = []
     for procs in (1, 3):
         d = run(8191, "--new", 100, "--out", 20, "--c", 8, "--prompts", 200, "--range", .8, "--procs", procs); s = dump(8191); got.append(sorted(x[1:] for x in s["seen"]))

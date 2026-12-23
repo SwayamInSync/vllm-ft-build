@@ -34,5 +34,6 @@ The blocks are defined at the top of `runner.py`.
 - Prompt counts are set once per workload, on the first setup, and reused for the others.
 - Request number i has the same tokens on every server. Repeats use different tokens, so no run hits a cache filled by an earlier one, except for a prefix that is meant to be cached.
 - Lengths vary between 80 and 100% of the nominal one, equally on both sides. With equal lengths, all streams end and restart together, and first-token time then depends on whether the engines happen to be in phase.
+- Users arrive over about three seconds, at most 100 ms apart, and the rate counts from the moment all are there. When all connect at once, a few of stock's API processes take most of the connections and stock looks slower than it is: with 8 processes and a 100,000-token cached prompt by 18%. The gate rejects such runs.
 - Every workload gets an untimed warm-up on every server, and the order of the setups reverses with every repeat.
 - Server and client run on separate physical cores.

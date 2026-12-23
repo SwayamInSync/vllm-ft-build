@@ -125,7 +125,7 @@ def check_results(lines):
         for c in P:
             f = C.get("FT" + c[1:], {})
             if set(C[c]) != set(f): bad.append(f"{w}: {c} ran {len(C[c])} times and FT{c[1:]} {len(f)}")
-        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images"):
+        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive"):
             v = {json.dumps(x.get(field)) for R in C.values() for x in R.values()}
             if len(v) > 1: bad.append(f"{w}: setups got a different {field}: {sorted(v)}")
         for rep in {r for R in C.values() for r in R}:
@@ -134,6 +134,7 @@ def check_results(lines):
         for c, R in C.items():
             for r, x in R.items():
                 if x["failed"]: bad.append(f"{w}: {c} rep {r} had {x['failed']} failed requests")
+                if x["c"] > 1 and not x.get("arrive") and c not in ("P1", "FT1"): bad.append(f"{w}: all users connected at once, which crowds them onto a few of stock's API processes")
                 if x["client"]["busy"]: bad.append(f"{w}: the client was the bottleneck for {c} rep {r}")
                 if x["out"] > 1 and x["range"] >= 1: bad.append(f"{w}: every answer has the same length, so streams can restart in lockstep")
         hit = [x["hit_rate"] for R in C.values() for x in R.values()]

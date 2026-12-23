@@ -16,6 +16,7 @@ A = ap.add_argument
 A("--port", type=int, required=True); A("--model", required=True); A("--tag", default="")
 A("--prefix", type=int, default=0, help="shared, warm prefix tokens"); A("--new", type=int, default=875); A("--out", type=int, default=16)
 A("--c", type=int, default=0, help="closed loop: requests in flight"); A("--rate", type=float, default=0, help="open loop: requests per second")
+A("--arrive", type=float, default=3.2, help="closed loop: the users arrive over this many seconds, at most 100 ms apart. 0: all at once, which crowds them onto a few of stock's API processes")
 A("--dist", choices=("constant", "poisson"), default="poisson"); A("--prompts", type=int, required=True, help="timed HTTP requests, the same for every config")
 A("--batch", type=int, default=1, help="prompts per HTTP request, not streamed when above 1")
 A("--inject-rate", type=float, default=0); A("--inject-prefix", type=int, default=100000); A("--inject-new", type=int, default=875); A("--inject-out", type=int, default=16)
@@ -33,6 +34,7 @@ if bool(a.c) == bool(a.rate): ap.error("give either --c or --rate")
 if (a.images or a.inject_images) and not a.text: ap.error("pictures go through the chat endpoint, which needs --text TOKENIZER")
 if a.turns > 1 and (a.rate or not a.images or a.prompts % a.turns): ap.error("--turns needs --c, --images and a multiple of TURNS prompts")
 if a.inject_images: a.inject_prefix = 0
+gap = min(.1, a.arrive / a.c) if a.c else 0
 URL, HDR = f"http://127.0.0.1:{a.port}/v1/", {"Content-Type": "application/json"}
 now = time.perf_counter  # CLOCK_MONOTONIC, shared by all client processes
 TOK = None
@@ -172,7 +174,8 @@ def client(rank, nxt, begin, stop, q):
                 i = nxt.value; nxt.value += 1
             return i
 
-        async def slot(s):
+        async def slot(s, user):
+            await asyncio.sleep(user * gap)
             own = session(1) if a.sticky else None
             while (k := take() * a.turns) < a.prompts:
                 for i in range(k, k + a.turns): reqs.append([i, *await send(own or s, bodies(i), a.batch == 1)])
@@ -211,7 +214,7 @@ def client(rank, nxt, begin, stop, q):
                     live.append(asyncio.create_task(at(s, t, i, data, inj, True)))
                 await asyncio.gather(*live)
             bg = asyncio.create_task(injector())
-            await asyncio.gather(*([at(s, t, i, d, reqs, True) for t, i, d in tasks] if a.rate else [slot(s) for _ in range(loop_c)]))
+            await asyncio.gather(*([at(s, t, i, d, reqs, True) for t, i, d in tasks] if a.rate else [slot(s, rank + a.procs * j) for j in range(loop_c)]))
             wall, cpu = now() - begin.value, sum(resource.getrusage(resource.RUSAGE_SELF)[:2]) - c0
             q.put("done"); await bg; tick.cancel()
         return dict(reqs=reqs, inj=inj, lag=sorted(lag), cpu=cpu / wall)
@@ -277,16 +280,18 @@ def main():
     [p.join() for p in ps]
     rs = sorted(r for p in parts for r in p["reqs"]); inj = [r for p in parts for r in p["inj"]]
     ok = [r for r in rs if not r[6]]; bad = [r[6] for r in rs + inj if r[6]]
-    out = dict(tag=a.tag, **{k: v for k, v in vars(a).items() if k in ("prefix", "new", "out", "c", "rate", "batch", "inject_rate", "logprobs", "prompts", "procs", "seed", "range", "images", "images_min", "image_size", "turns", "sticky", "inject_images")}, text=bool(a.text),
+    out = dict(tag=a.tag, **{k: v for k, v in vars(a).items() if k in ("prefix", "new", "out", "c", "rate", "batch", "inject_rate", "logprobs", "prompts", "procs", "seed", "range", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive")}, text=bool(a.text),
                failed=len(bad), error=bad[0] if bad else "")
     if ok:
         first, last = begin.value, max(r[2][-1] for r in ok); dur = last - first
         tin, tout = sum(r[4] for r in ok), sum(r[3] for r in ok)
         out |= dict(duration_s=round(dur, 3), req_s=round(len(ok) * a.batch / dur, 3), out_tok_s=round(tout / dur, 1), total_tok_s=round((tin + tout) / dur, 1))
-        ends = sorted(r[2][-1] for r in ok); lo, hi = (ends[a.c - 1], max(r[1] for r in ok)) if a.c and len(ok) > a.c else (0, 0)
-        if hi > lo:  # every slot has finished a request, and none has run out of work
+        ends = sorted(r[2][-1] for r in ok); lo, hi = (max(ends[a.c - 1], first + gap * a.c), max(r[1] for r in ok)) if a.c and len(ok) > a.c else (0, 0)
+        if hi > lo:  # every user is there, as many requests as users have finished, and nobody has run out of work
             tok = sum(r[3] * sum(lo < t <= hi for t in r[2]) / len(r[2]) for r in ok)
             out["steady"] = dict(s=round(hi - lo, 3), req_s=round(sum(lo < t <= hi for t in ends) * a.batch / (hi - lo), 3), out_tok_s=round(tok / (hi - lo), 1))
+            if gap:  # the time before everyone was there does not count
+                s = out["steady"]; out |= dict(whole={k: out[k] for k in ("req_s", "out_tok_s", "total_tok_s")}, req_s=s["req_s"], out_tok_s=s["out_tok_s"], total_tok_s=round(s["req_s"] / a.batch * (tin + tout) / len(ok), 1))
         out |= stats(rs)
         out |= dict(prompt_tokens=[min(r[4] for r in ok), max(r[4] for r in ok)], hit_rate=round(sum(r[5] for r in ok) / tin, 4), warm_cached=cached)
     if inj: out["injected"] = dict(n=len(inj), **stats(inj))

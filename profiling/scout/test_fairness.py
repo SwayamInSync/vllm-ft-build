@@ -43,7 +43,7 @@ check("a log without settings", f.check_loaded("P1", logs("e", "P1", ("non-defau
 g = tmp / "gil.log"; g.write_text(F.read_text() + "\nThe global interpreter lock (GIL) has been enabled to load module 'x'\n"); check("the GIL came back on FT", f.check_loaded("FT4", g), "GIL")
 
 def run(conf, rep, **kw):
-    return dict(key=["B", "m", conf, rep, "cell"], prompts=100, range=.8, new=1, out=16, prefix=0, c=8, batch=1, inject_rate=0, logprobs=0, seed=rep, prompt_tokens=[8, 10], failed=0, client={"busy": False}, hit_rate=.99) | kw
+    return dict(key=["B", "m", conf, rep, "cell"], prompts=100, range=.8, new=1, out=16, prefix=0, c=8, batch=1, inject_rate=0, logprobs=0, seed=rep, prompt_tokens=[8, 10], failed=0, client={"busy": False}, hit_rate=.99, arrive=3.2) | kw
 R = [run(c, r) for c in ("P4", "P8", "FT4", "FT8") for r in range(2)]
 def res(**at):  # change one field of one run
     x = copy.deepcopy(R); [x[4].__setitem__(k, v) for k, v in at.items()]; return f.check_results(x)
@@ -53,7 +53,7 @@ check("stock 8 without FT8", f.check_results([x for x in R if x["key"][2] != "FT
 check("FT ran once more", f.check_results(R + [run("FT4", 2)]), "ran 2 times and FT4 3")
 check("fewer requests for FT", res(prompts=90), "different prompts"); check("other prompts for FT", res(seed=7), "different prompts in rep")
 check("longer prompts for FT", res(prompt_tokens=[8, 12]), "prompt lengths differ"); check("a failed request", res(failed=1), "failed")
-check("the client was the limit", res(client={"busy": True}), "bottleneck"); check("FT hits the cache more", res(hit_rate=.9), "cache hits differ"); check("other hits in conversations are a result", f.check_results([x | {"turns": 6} | ({"hit_rate": .9} if i == 4 else {}) for i, x in enumerate(R)]), None)
+check("all users at once", f.check_results([x | {"arrive": 0} for x in R]), "connected at once"); check("the client was the limit", res(client={"busy": True}), "bottleneck"); check("FT hits the cache more", res(hit_rate=.9), "cache hits differ"); check("other hits in conversations are a result", f.check_results([x | {"turns": 6} | ({"hit_rate": .9} if i == 4 else {}) for i, x in enumerate(R)]), None)
 check("all answers equally long", f.check_results([x | {"range": 1} for x in R]), "same length"); check("one-token answers may be equal", f.check_results([x | {"range": 1, "out": 1} for x in R]), None)
 
 v = tmp / "venv"; sp = v / "lib/python3.14/site-packages"; d = sp / "pkg-1.0.dist-info"; d.mkdir(parents=True); (sp / "pkg.py").write_text("x = 1\n")
