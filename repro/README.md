@@ -16,7 +16,7 @@ What each of the 52 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_
 - Linux on x86-64 with one or more NVIDIA GPUs. An H200 or another GPU with FlashAttention support for benchmarks, any recent one for the checks.
 - The CUDA 13.1 toolkit, the version these builds were tested with. NVIDIA's package `cuda-toolkit-13-1` installs it next to other versions; then set `CUDA_HOME=/usr/local/cuda-13.1`. The default is `/usr/local/cuda`.
 - [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs/). uv downloads both Pythons.
-- `apt-get install -y git curl patch build-essential pkg-config libnuma-dev zlib1g-dev ccache`. ccache is optional.
+- `apt-get install -y git curl patch build-essential pkg-config libnuma-dev zlib1g-dev ninja-build ccache`. ccache is optional.
 - About 45 GB of free disk while building, and 8 GB of memory per compile job. The number of jobs is chosen from the memory.
 
 ## 2. Build
@@ -33,7 +33,7 @@ Everything goes into `env/stock` and `env/ft`. Set `STOCK_DIR` or `FT_DIR` for o
 
 `build_stock.sh` ends by comparing every file with the checksums of its package. `build_ft.sh` ends by checking the package versions, that the installed fork equals its source commit, and that no module turns the GIL on.
 
-With empty caches the fork took 35 minutes on 64 CPU threads and 251 GB of memory, for one GPU type. It compiles Triton, eight smaller packages and vLLM's own GPU code. Running the script again continues where it stopped.
+With empty caches the fork took 35 to 40 minutes, on 64 CPU threads with 251 GB of memory and on an H200 machine with 88 threads. It compiles Triton, eight smaller packages and vLLM's own GPU code. Running the script again continues where it stopped.
 
 ## 3. Test
 
@@ -68,8 +68,10 @@ On a small GPU use `--models 360M --kv-gb 2` and `--blocks L1`. Qwen3-0.6B does 
 ## 5. Run a server
 
 ```bash
-source env/ft/.venv/bin/activate && PYTHON_GIL=0 VLLM_USE_DEEP_GEMM=0 FLASHINFER_WORKSPACE_BASE=$PWD/env/ft/fi-workspace vllm serve Qwen/Qwen3-0.6B
+PYTHON_GIL=0 VLLM_USE_DEEP_GEMM=0 FLASHINFER_WORKSPACE_BASE=$PWD/env/ft/fi-workspace env/ft/.venv/bin/vllm serve Qwen/Qwen3-0.6B
 ```
+
+Start it by its path like this, on stock too. FlashInfer compiles kernels at the first start, with the first `nvcc` on the path or else the one in `/usr/local/cuda`. An activated environment puts NVIDIA's `nvcc` 13.5 package first, which does not fit the headers FlashInfer brings, and the server does not start. This is a problem of the stock packages.
 
 The normal vLLM options apply. `--data-parallel-size` sets the number of GPUs and `--api-server-count` the number of API threads. DeepGEMM is switched off because its module turns the GIL on; only FP8 and DeepSeek models use it.
 

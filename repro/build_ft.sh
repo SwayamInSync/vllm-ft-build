@@ -14,6 +14,7 @@ export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}; export CUDA_PATH=$CUDA_HOME PATH
 need nvcc "install the CUDA 13 toolkit or set CUDA_HOME"
 need cargo "see https://rustup.rs/"
 for t in git curl patch gcc g++ pkg-config; do need $t "install it from your distribution"; done
+need ninja "install ninja-build. FlashInfer calls it when a server starts"
 for h in numa.h:libnuma-dev zlib.h:zlib1g-dev; do [ -e "/usr/include/${h%%:*}" ] || { echo "${h%%:*} is missing: install ${h##*:}"; exit 1; }; done
 
 # FlashAttention and FlashMLA are compiled for these GPU types. Default: the GPUs in this machine.
