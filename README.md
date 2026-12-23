@@ -12,7 +12,7 @@ that the official vLLM package supports.  Use with caution.*
 | Folder | What is in it |
 |---|---|
 | [`repro/`](repro/) | Build and test scripts for both sides |
-| [`patches/`](patches/) | The fork as 53 patches, one per commit, and the patches to its dependencies |
+| [`patches/`](patches/) | The fork as 54 patches, one per commit, and the patches to its dependencies |
 | [`profiling/PATCH_LOG.md`](profiling/PATCH_LOG.md) | What each patch does, and why |
 | [`profiling/scout/`](profiling/scout/), [`profiling/checks/`](profiling/checks/) | The benchmark with its fairness rules, and checks of server features against stock |
 | other files in `profiling/` | Experiments from July and August 2026. `REPORT.md` says which of their conclusions were withdrawn |

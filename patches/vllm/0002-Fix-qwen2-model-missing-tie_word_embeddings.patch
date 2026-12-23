@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amineh Dadsetan <amineh.dadsetan@gmail.com>
 Date: Sun, 22 Feb 2026 17:26:25 -0800
-Subject: [PATCH 02/53] Fix qwen2 model, missing 'tie_word_embeddings'
+Subject: [PATCH 02/54] Fix qwen2 model, missing 'tie_word_embeddings'
 
 ---
  vllm/model_executor/models/qwen2.py | 8 ++++++--

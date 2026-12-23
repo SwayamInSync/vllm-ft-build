@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 19:56:11 +0530
-Subject: [PATCH 12/53] Free-threaded tokenizer pool: per-thread tokenizer
+Subject: [PATCH 12/54] Free-threaded tokenizer pool: per-thread tokenizer
  copies (gated, default-off)
 
 maybe_make_thread_pool routes every public tokenizer call through a shared

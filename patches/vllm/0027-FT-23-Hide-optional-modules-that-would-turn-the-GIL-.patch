@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 27/53] FT-23: Hide optional modules that would turn the GIL
+Subject: [PATCH 27/54] FT-23: Hide optional modules that would turn the GIL
  back on
 
 ---

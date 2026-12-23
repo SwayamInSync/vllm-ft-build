@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Tue, 4 Aug 2026 12:13:54 +0530
-Subject: [PATCH 17/53] Profiling: trace FT in-process admission handoffs
+Subject: [PATCH 17/54] Profiling: trace FT in-process admission handoffs
 
 Add request-correlated reference-handoff spans and a single process-wide CPU+CUDA Kineto mode for two in-process engines.
 ---
