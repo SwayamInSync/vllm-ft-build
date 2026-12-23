@@ -1,6 +1,6 @@
 """Write machine.json for this machine: which CPU cores serve and which send requests, KV cache sizes, and the official models.
 
-mkmachine.py OUT.json --models 0.6B,VL8B [--gpus 0,1] [--kv-gb 60] [--download]
+mkmachine.py OUT.json --models 0.6B,VL8B [--gpus 0,1] [--kv-gb 60] [--max-len 8192] [--download]
 Models are official Hugging Face repositories at pinned revisions. --download fetches the ones that are missing."""
 import argparse, json, os, subprocess, sys
 from collections import defaultdict
@@ -13,7 +13,8 @@ MODELS = {  # name: repository, revision, longest context used
     "7B-1M": ("Qwen/Qwen2.5-7B-Instruct-1M", "e28526f7bb80e2a9c8af03b831a9af3812f18fba", 131072),
 }
 ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("out"); ap.add_argument("--models", default=",".join(MODELS)); ap.add_argument("--gpus", default="")
-ap.add_argument("--kv-gb", type=float, default=60, help="KV cache per GPU, the same for both sides"); ap.add_argument("--download", action="store_true"); a = ap.parse_args()
+ap.add_argument("--kv-gb", type=float, default=60, help="KV cache per GPU, the same for both sides"); ap.add_argument("--max-len", type=int, default=0, help="a shorter context, for small GPUs")
+ap.add_argument("--download", action="store_true"); a = ap.parse_args()
 gpus = a.gpus or ",".join(subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True, text=True, check=True).stdout.split())
 
 
@@ -35,7 +36,7 @@ def without_dual_chunk(src):
 
 def model(name):
     repo, rev, longest = MODELS[name]; p = snapshot(repo, rev)
-    return {"path": str(without_dual_chunk(p) if name == "7B-1M" else p), "repo": repo, "revision": rev, "kv_bytes": int(a.kv_gb * 1e9), "max_len": longest}
+    return {"path": str(without_dual_chunk(p) if name == "7B-1M" else p), "repo": repo, "revision": rev, "kv_bytes": int(a.kv_gb * 1e9), "max_len": min(longest, a.max_len or longest)}
 
 
 rows = [list(map(int, l.split(","))) for l in subprocess.run(["lscpu", "-p=CPU,CORE,NODE"], capture_output=True, text=True).stdout.splitlines() if l[0] != "#"]
