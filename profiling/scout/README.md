@@ -1,0 +1,38 @@
+# Stock against vllm-ft
+
+A benchmark that treats both sides alike: official models with real weights, the same requests, the same launch options, equal numbers of API servers (stock) and API threads (fork), and stock exactly as vLLM ships it. Build both sides first, see [`repro/README.md`](../../repro/README.md).
+
+| File | What it does |
+|---|---|
+| `mkmachine.py` | Writes `machine.json`: CPU cores for the server and the client, KV cache size, models at pinned revisions |
+| `fairness.py`, `test_fairness.py` | The gate. Nothing is timed and no table is printed unless stock is exactly as shipped and both sides match |
+| `equiv.py`, `equiv_mm.py`, `dual.py` | Do both sides give the same answers? Run one before any timing. `equiv.py` and `dual.py` need two GPUs |
+| `runner.py` | Starts each setup, runs its workloads, saves one line per run. Continues where it stopped |
+| `pairs.py`, `analyze.py` | Tables, paired by repeat |
+| `lcclient.py`, `mock_server.py`, `test_client.py` | The client that sends the requests, and the tests of its measurements |
+| `paths.py` | Where the two environments and the models are |
+
+`P2` is stock with two API servers, `FT2` the fork with two API threads. A stock setup is only ever compared with the fork at the same count.
+
+## Workloads
+
+The blocks are defined at the top of `runner.py`.
+
+| Block | GPUs | Model | Workload |
+|---|---|---|---|
+| `V1` | all | Qwen3-VL-8B-Instruct | New pictures, repeated questions about the same pictures, document pages, text with pictures arriving |
+| `V2` | one | Qwen3-VL-8B-Instruct | New pictures and repeated questions |
+| `L1` | one | Qwen3-0.6B | 20 logprobs per token |
+| `B1` | all | Qwen2.5-7B-Instruct-1M | 100,000 cached tokens and a short new part |
+
+`B3` to `B5` use more models, which `mkmachine.py` does not list. Add them to its table first.
+
+## Rules built in
+
+- `runner.py` refuses any option on stock except the server count. Every file of stock's environment must match the checksum of its package.
+- Every option that is not vLLM's default is listed in `fairness.py` with the reason, and both sides get it.
+- Prompt counts are set once per workload, on the first setup, and reused for the others.
+- Request number i has the same tokens on every server. Repeats use different tokens, so no run hits a cache filled by an earlier one, except for a prefix that is meant to be cached.
+- Lengths vary between 80 and 100% of the nominal one, equally on both sides. With equal lengths, all streams end and restart together, and first-token time then depends on whether the engines happen to be in phase.
+- Every workload gets an untimed warm-up on every server, and the order of the setups reverses with every repeat.
+- Server and client run on separate physical cores.
