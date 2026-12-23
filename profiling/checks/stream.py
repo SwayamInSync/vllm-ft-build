@@ -31,5 +31,5 @@ async def main():
         res[f"next chunk after {wait} s"] = dict(ok=sum(isinstance(x, tuple) for x in r), distinct_answers=len({str(x[0]) if isinstance(x, tuple) else repr(x)[:120] for x in r}), first=str(r[0])[:200])
         for b in bg: b.cancel()
         await asyncio.gather(*bg, return_exceptions=True)
-    print("RESULT", json.dumps(res)); sys.stdout.flush(); os._exit(0)
+    print("RESULT", json.dumps(res)); sys.stdout.flush(); llm.shutdown(); os._exit(0)
 if __name__ == "__main__": asyncio.run(main())

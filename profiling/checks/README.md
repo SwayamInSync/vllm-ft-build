@@ -1,12 +1,13 @@
 # Server checks against stock
 
-They start real servers and compare the fork with stock. They do not measure speed, and the stand-in models are never used for benchmarks. Each server needs about 2 GB of memory per GPU.
+They start real servers and compare the fork with stock. The benchmark is in [`scout`](../scout); nothing here is a benchmark result, and the stand-in models are never used for one. Each server needs about 2 GB of memory per GPU.
 
 | File | What it compares |
 |---|---|
 | `make_models.py` | Writes a small random mixture-of-experts model and two random LoRA adapters. Run it once, first |
 | `features.py` | Metrics, traces, KV events, LoRA, cache resets, sleep and wake, three ways of pausing, automatic context length, the mixture-of-experts model |
 | `stream.py` | Requests whose prompt arrives in pieces |
+| `speed.py` | The speed of two builds of the fork, side by side, for before and after a change |
 
 ```bash
 P=../../env/stock/.venv/bin/python
