@@ -1,5 +1,5 @@
 """Stock and the fork at the same count, side by side. pairs.py OUTDIR
-Ratios are fork / stock, paired by repeat: above 1 is better for requests, below 1 is better for times and CPU. A lead is only called when at least two repeats agree and it is above 3%."""
+Ratios are fork / stock. The first number divides the averages, so that it matches the two columns; the numbers in brackets are the single repeats. Above 1 is better for requests, below 1 is better for times and CPU. A lead is only called when at least two repeats agree and it is above 3%."""
 import json, statistics as st, sys
 from collections import defaultdict
 from pathlib import Path
@@ -20,5 +20,5 @@ for (b, cell), C in D.items():
         P, T = C.get("P" + n, {}), C.get("FT" + n, {}); reps = sorted(P.keys() & T.keys())
         if not reps: continue
         v = lambda R, f: (lambda q: st.mean(q) if q else None)([f(R[r]) for r in reps if f(R[r]) is not None]); show = lambda R, f: (lambda q: "" if q is None else f"{q:.1f}" if q < 1000 else f"{q:.0f}")(v(R, f))
-        q = [T[r]["req_s"] / P[r]["req_s"] for r in reps]; w = "one repeat only" if len(q) < 2 else "fork ahead" if min(q) > 1 and st.mean(q) > 1.03 else "stock ahead" if max(q) < 1 and st.mean(q) < .97 else "level" if all(abs(z - 1) <= .05 for z in q) else "unclear"
-        print(f"| {n} | " + " | ".join(f"{show(P, f)} → {show(T, f)}" if show(P, f) else "" for f in F.values()) + f" | {st.mean(q):.2f} ({', '.join(f'{z:.2f}' for z in q)}) | {w} |")
+        q = [T[r]["req_s"] / P[r]["req_s"] for r in reps]; m = v(T, F["req/s"]) / v(P, F["req/s"]); w = "one repeat only" if len(q) < 2 else "fork ahead" if min(q) > 1 and m > 1.03 else "stock ahead" if max(q) < 1 and m < .97 else "level" if all(abs(z - 1) <= .05 for z in q) else "unclear"
+        print(f"| {n} | " + " | ".join(f"{show(P, f)} → {show(T, f)}" if show(P, f) else "" for f in F.values()) + f" | {m:.2f} ({', '.join(f'{z:.2f}' for z in q)}) | {w} |")
