@@ -13,7 +13,7 @@ for x in map(json.loads, (out / "results.jsonl").read_text().splitlines()):
     if not x["failed"]: D[b, cell][conf][rep] = x
 g = lambda x, *p: g(x.get(p[0]) or {}, *p[1:]) if len(p) > 1 else x.get(p[0])
 F = {"req/s": lambda x: x["req_s"], "first token p50": lambda x: g(x, "ttft_ms", "p50"), "first token p99": lambda x: g(x, "ttft_ms", "p99"), "slowest gap": lambda x: g(x, "itl_ms", "max"), "gap p99": lambda x: g(x, "itl_ms", "p99"),
-     "cores": lambda x: g(x, "server", "cores"), "RAM GB": lambda x: g(x, "server", "rss_mib") / 1024, "GPU %": lambda x: st.mean(x["gpu_util"]), "cache hits %": lambda x: 100 * x["hit_rate"], "picture first token p50": lambda x: g(x, "injected", "ttft_ms", "p50")}
+     "cores": lambda x: g(x, "server", "cores"), "RAM GB": lambda x: g(x, "server", "rss_mib") / 1024, "GPU %": lambda x: st.mean(x["gpu_util"]), "cache hits %": lambda x: None if x["hit_rate"] is None else 100 * x["hit_rate"], "picture first token p50": lambda x: g(x, "injected", "ttft_ms", "p50")}
 for (b, cell), C in D.items():
     print(f"\n### {b}: {cell}\n\n| Count | " + " | ".join(F) + " | fork / stock, requests | Verdict |\n|" + "---|" * (len(F) + 3))
     for n in sorted({c.lstrip("PFT") for c in C}, key=int):

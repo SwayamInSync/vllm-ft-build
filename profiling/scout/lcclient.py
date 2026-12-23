@@ -16,7 +16,7 @@ A = ap.add_argument
 A("--port", type=int, required=True); A("--model", required=True); A("--tag", default="")
 A("--prefix", type=int, default=0, help="shared, warm prefix tokens"); A("--new", type=int, default=875); A("--out", type=int, default=16)
 A("--c", type=int, default=0, help="closed loop: requests in flight"); A("--rate", type=float, default=0, help="open loop: requests per second")
-A("--arrive", type=float, default=3.2, help="closed loop: the users arrive over this many seconds, at most 100 ms apart. 0: all at once, which crowds them onto a few of stock's API processes")
+A("--arrive", type=float, default=0, help="closed loop: the users arrive over this many seconds, at most 100 ms apart. 0: all at once, as `vllm bench serve` does")
 A("--dist", choices=("constant", "poisson"), default="poisson"); A("--prompts", type=int, required=True, help="timed HTTP requests, the same for every config")
 A("--batch", type=int, default=1, help="prompts per HTTP request, not streamed when above 1")
 A("--inject-rate", type=float, default=0); A("--inject-prefix", type=int, default=100000); A("--inject-new", type=int, default=875); A("--inject-out", type=int, default=16)

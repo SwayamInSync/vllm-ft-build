@@ -24,7 +24,7 @@ async def comp(req):
     live -= 1; return r
 async def chat(req):
     """Chat with pictures: records which pictures and texts came, on which connection, and when. Opens with a chunk without a token, as vLLM does."""
-    d = json.loads(await req.read()); t = asyncio.get_running_loop().time(); parts = [c for m in d["messages"] if m["role"] == "user" for c in m["content"]]; n = d["max_tokens"]
+    d = json.loads(await req.read()); t = asyncio.get_running_loop().time(); parts = [c for m in d["messages"] if m["role"] == "user" for c in m["content"]]; n = d.get("max_tokens") or d["max_completion_tokens"]
     pics = [base64.b64decode(c["image_url"]["url"].split(",", 1)[1], validate=True) for c in parts if c["type"] == "image_url"]
     chats.append(dict(pics=pics, texts=[c["text"] for c in parts if c["type"] == "text"], roles=[m["role"] for m in d["messages"]], port=req.transport.get_extra_info("peername")[1], out=n))
     r = web.StreamResponse(headers={"Content-Type": "text/event-stream"}); await r.prepare(req)

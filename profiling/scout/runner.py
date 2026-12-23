@@ -8,7 +8,7 @@ Prompt counts are measured once per cell on the first config and stored in plan.
 import argparse, json, os, re, signal, subprocess as sp, sys, time, urllib.request
 from pathlib import Path
 
-import fairness
+import fairness, vbench
 from paths import FT_DIR, FT_PY as FT, HF_HOME, STOCK_PY as STOCK
 
 HERE = Path(__file__).resolve().parent
@@ -18,6 +18,9 @@ GATE = True  # off only for devbox rehearsals with stand-in models, whose result
 
 def cell(prefix, new, out, c, batch=1, inject=0, range=1): return dict(prefix=prefix, new=new, out=out, c=c, batch=batch, inject=inject, range=range)
 def pics(new, out, c, images, size, low=0, turns=1, sticky=False): return cell(0, new, out, c, range=.8) | dict(images=images, images_min=low, image_size=size, turns=turns, sticky=sticky)
+
+
+def bench(prefix, new, out, c, prompts, ratio=.1, **kw): return cell(prefix, new, out, c, range=.9) | dict(tool="vllm bench serve", prompts=prompts, ratio=ratio) | kw  # lengths vary by 10% both ways
 
 
 # Stock runs exactly as vLLM ships it (user rule): no tuned stock setup, no added packages. P<n> is compared with FT<n>.
@@ -44,7 +47,18 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
     "L1": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 60, 2),  # one GPU
     "V2": (["VL8B"], ["P1", "P4", "FT1", "FT4"], {
         "1 new picture, c32": pics(64, 16, 32, 1, "mix"), "6 questions about 4 screenshots, c16": pics(64, 32, 16, 4, "1920x1080", turns=6)}, 40, 2),
+    # vLLM's own benchmark where it can express the workload (text prompts, so the server tokenizes them), and our client with users arriving at once and one after another.
+    "B1bench": (["7B-1M"], EQUAL, {
+        "vllm bench: 100K shared prefix + 128 > 16, c32": bench(100 * K, 128, 16, 32, 600), "vllm bench: 1K > 1K, c64": bench(0, 1024, 1024, 64, 512, warm=64),
+        "token IDs: 100K cached + 128 > 16, c32, at once": cell(100 * K, 128, 16, 32, range=V), "token IDs: 100K cached + 128 > 16, c32, one by one": cell(100 * K, 128, 16, 32, range=V) | dict(arrive=3.2)}, 35, 3),
+    "V1bench": (["VL8B"], ["P2", "P8", "FT2", "FT8"], {
+        "vllm bench: 1 picture of 1280x720, 64 > 16, c64": bench(0, 64, 16, 64, 1200, images=1, image_size="1280x720"),
+        "6 questions about 1 picture, c64, at once": pics(64, 32, 64, 1, "mix", turns=6), "6 questions about 1 picture, c64, one by one": pics(64, 32, 64, 1, "mix", turns=6) | dict(arrive=3.2),
+        "6 questions about 4 screenshots, c32, at once": pics(64, 32, 32, 4, "1920x1080", turns=6), "6 questions about 4 screenshots, c32, one by one": pics(64, 32, 32, 4, "1920x1080", turns=6) | dict(arrive=3.2)}, 35, 3),
+    "L1bench": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"vllm bench: 1K > 256, 20 logprobs, c64": bench(0, 1024, 256, 64, 1600, logprobs=20, warm=64),
+                                                                     "20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 35, 2),  # one GPU. One client process may be too slow for the tool here: see "limited"
 }
+ONE_GPU = ("V2", "L1", "L1bench")
 
 
 def config(name):
@@ -130,6 +144,7 @@ class Server:
 
 
 def client(m, srv, c, prompts, seed, tag, raw=""):
+    if c.get("tool"): return vbench.run(m, srv, c, prompts, seed, tag, m["client_cores"], STOCK, base_env(srv.gpus), raw)
     cmd = ["taskset", "-c", m["client_cores"], STOCK, str(HERE / "lcclient.py"), "--port", str(m["port"]), "--model", "m", "--tag", tag, "--prompts", str(prompts), "--seed", str(seed),
            "--engines", str(len(srv.gpus.split(","))), "--procs", str(min(m["client_procs"], c["c"])), "--pgid", str(srv.pgid), "--gpus", srv.gpus, "--vocab", str(m.get("vocab", 49000))]
     for k in ("prefix", "new", "out", "c", "batch", "range"): cmd += [f"--{k}", str(c[k])]
@@ -138,16 +153,25 @@ def client(m, srv, c, prompts, seed, tag, raw=""):
     if c.get("inject_images"): cmd += ["--inject-rate", str(c["inject"]), "--inject-images", str(c["inject_images"]), "--inject-new", "64"]
     elif c["inject"]: cmd += ["--inject-rate", str(c["inject"]), "--inject-prefix", str(m.get("inject_prefix", 100 * K))]
     if c.get("logprobs"): cmd += ["--logprobs", str(c["logprobs"])]
+    if c.get("arrive"): cmd += ["--arrive", str(c["arrive"])]
     if raw: cmd += ["--raw", str(raw)]
     r = sp.run(cmd, capture_output=True, text=True, env=base_env(srv.gpus))
     if not r.stdout.strip(): raise RuntimeError(f"{tag}: {r.stderr[-1500:]}")
     return json.loads(r.stdout.splitlines()[-1])
 
 
+def prompts_only(m, a):
+    """Build the prompts of vLLM's tool for all repeats at once, on every core, before anything is timed."""
+    jobs = {json.dumps(vbench.arguments(c, m["models"][x]["path"], m["port"], c["prompts"], 10 * r + i)) for b in a.blocks.split(",") for x in BLOCKS[b][0] if x in m["models"] for r in range(a.reps or m.get("reps", BLOCKS[b][4])) for i, c in enumerate(BLOCKS[b][2].values()) if c.get("tool")}
+    Path(m["prompts"]).mkdir(parents=True, exist_ok=True); ps = [sp.Popen([STOCK, str(HERE / "vbench.py"), m["prompts"], "--only-prompts", "--", *json.loads(j)], env=base_env(""), cwd="/") for j in sorted(jobs)]
+    return max(p.wait() for p in ps)
+
+
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("machine"); ap.add_argument("out"); ap.add_argument("--blocks", default=",".join(BLOCKS))
+    ap = argparse.ArgumentParser(); ap.add_argument("machine"); ap.add_argument("out"); ap.add_argument("--blocks", default=",".join(BLOCKS)); ap.add_argument("--prompts-only", action="store_true", help="build the prompts of vLLM's tool and stop")
     ap.add_argument("--deadline", type=float, default=0); ap.add_argument("--dry", action="store_true"); ap.add_argument("--configs", default="", help="only these setups of a block"); ap.add_argument("--reps", type=int, default=0)
-    a = ap.parse_args(); m = json.load(open(a.machine)); m.setdefault("port", 8600); out = Path(a.out); (out / "logs").mkdir(parents=True, exist_ok=True); (out / "raw").mkdir(exist_ok=True)
+    a = ap.parse_args(); m = json.load(open(a.machine)); m.setdefault("port", 8600); m.setdefault("prompts", str(Path(a.machine).resolve().parent / "prompts")); out = Path(a.out); (out / "logs").mkdir(parents=True, exist_ok=True); (out / "raw").mkdir(exist_ok=True)
+    if a.prompts_only: return prompts_only(m, a)
     plan_f, res_f = out / "plan.json", out / "results.jsonl"
     global GATE; GATE = not m.get("rehearsal")
     if GATE and not a.dry and (bad := fairness.check_env()): print("UNFAIR", *bad, sep="\n  "); return 1
@@ -164,7 +188,7 @@ def main():
         models, configs, cells, window, reps = BLOCKS[b]; window, reps = m.get("window_s", window), a.reps or m.get("reps", reps); configs = [x for x in configs if not a.configs or x in a.configs.split(",")]
         for model in models:
             if model not in m["models"]: say("no", model, "on this machine, block", b, "skipped"); continue
-            mdl = m["models"][model]; gpus = mdl.get("gpus", m["gpus"]).split(",")[0] if b in ("V2", "L1") else mdl.get("gpus", m["gpus"]); m["tokenizer"] = mdl["path"]
+            mdl = m["models"][model]; gpus = mdl.get("gpus", m["gpus"]).split(",")[0] if b in ONE_GPU else mdl.get("gpus", m["gpus"]); m["tokenizer"] = mdl["path"]
             for rep in range(reps):
                 order = configs[::-1] if rep % 2 else configs  # balanced: every config runs early and late
                 for name in order:
@@ -191,8 +215,9 @@ def main():
                         for x in todo:
                             c = cells[x] | mdl.get("cell", {}); k = f"{b}|{model}|{x}"; i = list(cells).index(x)
                             up = lambda n: -(-n // c.get("turns", 1)) * c.get("turns", 1)  # whole conversations only
+                            if c.get("tool"): plan[k], warm = c["prompts"], {"failed": 0}  # the tool warms up itself
                             few = up(max(c["c"], 2 * m["client_procs"]))
-                            warm = client(m, srv, c, few, 900 + i, "warm")  # untimed: compiles kernels, fills the prefix cache
+                            if not c.get("tool"): warm = client(m, srv, c, few, 900 + i, "warm")  # untimed: compiles kernels, fills the prefix cache
                             if k not in plan:
                                 w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size")
                                 if w["failed"]: say("FAILED", tag, x, w["error"][:300], "see", srv.log); return 1
