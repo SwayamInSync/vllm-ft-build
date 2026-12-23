@@ -61,7 +61,7 @@ $P equiv_mm.py machine.json 0.6B out/answers --text-only
 $P runner.py machine.json out/run --blocks L1,V1,V2 && $P pairs.py out/run
 ```
 
-On a small GPU, `--models 0.6B --kv-gb 2 --max-len 8192` is enough to compare the answers.
+On a small GPU use `--models 360M --kv-gb 2` and `--blocks L1`. Qwen3-0.6B does not work there under load: on an RTX 2060 FlashInfer's prefill kernel fails with "invalid argument", on stock and the fork alike.
 
 `equiv_mm.py` checks that both sides give the same answers. `runner.py` times them and refuses to start if stock is not exactly as shipped or if the two sides differ in any setting. [`profiling/scout/README.md`](../profiling/scout/README.md) explains the workloads and the rules.
 

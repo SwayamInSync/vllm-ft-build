@@ -11,8 +11,9 @@ MODELS = {  # name: repository, revision, longest context used
     "0.6B": ("Qwen/Qwen3-0.6B", "c1899de289a04d12100db370d81485cdf75e47ca", 40960),
     "VL8B": ("Qwen/Qwen3-VL-8B-Instruct", "0c351dd01ed87e9c1b53cbc748cba10e6187ff3b", 32768),
     "7B-1M": ("Qwen/Qwen2.5-7B-Instruct-1M", "e28526f7bb80e2a9c8af03b831a9af3812f18fba", 131072),
+    "360M": ("HuggingFaceTB/SmolLM2-360M-Instruct", "a10cc1512eabd3dde888204e902eca88bddb4951", 8192),  # for small GPUs
 }
-ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("out"); ap.add_argument("--models", default=",".join(MODELS)); ap.add_argument("--gpus", default="")
+ap = argparse.ArgumentParser(description=__doc__); ap.add_argument("out"); ap.add_argument("--models", default="0.6B,VL8B,7B-1M", help="of " + ", ".join(MODELS)); ap.add_argument("--gpus", default="")
 ap.add_argument("--kv-gb", type=float, default=60, help="KV cache per GPU, the same for both sides"); ap.add_argument("--max-len", type=int, default=0, help="a shorter context, for small GPUs")
 ap.add_argument("--download", action="store_true"); a = ap.parse_args()
 gpus = a.gpus or ",".join(subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"], capture_output=True, text=True, check=True).stdout.split())
@@ -43,7 +44,10 @@ rows = [list(map(int, l.split(","))) for l in subprocess.run(["lscpu", "-p=CPU,C
 core = defaultdict(list); [core[node, c].append(cpu) for cpu, c, node in rows]
 cores = [sorted(v) for _, v in sorted(core.items())]; n = len(cores); k = max(4, round(n * .27)); join = lambda xs: ",".join(str(c) for x in xs for c in x)
 server, client = cores[:n - k], cores[n - k:]; half = len(server) // 2; g = gpus.split(",")
+models = {m: model(m) for m in a.models.split(",")}
+configs = [json.loads((Path(x["path"]) / "config.json").read_text()) for x in models.values()]
+vocab = min([150000] + [c.get("vocab_size") or c["text_config"]["vocab_size"] for c in configs])  # random prompts use token ids below this
 Path(a.out).write_text(json.dumps({
-    "gpus": gpus, "server_cores": join(server), "client_cores": join(client), "client_procs": min(8, k), "vocab": 150000, "forbid_backends": ["TRITON_ATTN"],
-    "split": [[g[0], join(server[:half])], [g[-1], join(server[half:])]], "models": {m: model(m) for m in a.models.split(",")}}, indent=1))
+    "gpus": gpus, "server_cores": join(server), "client_cores": join(client), "client_procs": min(8, k), "vocab": vocab, "forbid_backends": ["TRITON_ATTN"],
+    "split": [[g[0], join(server[:half])], [g[-1], join(server[half:])]], "models": models}, indent=1))
 print(f"{n} physical cores: {n - k} for the server, {k} for the client; GPUs {gpus}")

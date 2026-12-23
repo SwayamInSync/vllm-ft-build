@@ -41,7 +41,7 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
         "1-4 pictures of 640x640, 400 > 150, c64": pics(400, 150, 64, 4, "640x640", low=1),
         "4-6 pages, short answer, c32": pics(64, 8, 32, 6, "896x1152", low=4),
         "1K>1K c64 + 4 picture requests per s": cell(0, 1024, 1024, 64, inject=4, range=.8) | dict(inject_images=1, image_size="mix")}, 40, 2),
-    "L1": (["0.6B"], ["P1", "P4", "FT1", "FT4"], {"20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 60, 2),  # one GPU
+    "L1": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 60, 2),  # one GPU
     "V2": (["VL8B"], ["P1", "P4", "FT1", "FT4"], {
         "1 new picture, c32": pics(64, 16, 32, 1, "mix"), "6 questions about 4 screenshots, c16": pics(64, 32, 16, 4, "1920x1080", turns=6)}, 40, 2),
 }
@@ -194,7 +194,9 @@ def main():
                             few = up(max(c["c"], 2 * m["client_procs"]))
                             warm = client(m, srv, c, few, 900 + i, "warm")  # untimed: compiles kernels, fills the prefix cache
                             if k not in plan:
-                                w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size"); rate = (w.get("steady") or w)["req_s"] / c["batch"]
+                                w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size"); 
+                                if w["failed"]: say("FAILED", tag, x, w["error"][:300], "see", srv.log); return 1
+                                rate = (w.get("steady") or w)["req_s"] / c["batch"]
                                 plan[k] = up(max(c["c"] * (4 if c["out"] >= 1000 else 10), round(rate * window))); plan_f.write_text(json.dumps(plan, indent=1))
                             r = client(m, srv, c, plan[k], 10 * rep + i, tag, out / "raw" / f"{tag}.{i}.json.gz")
                             if p := srv.problems(): r["log_problems"] = p

@@ -22,7 +22,7 @@ The blocks are defined at the top of `runner.py`.
 |---|---|---|---|
 | `V1` | all | Qwen3-VL-8B-Instruct | New pictures, repeated questions about the same pictures, document pages, text with pictures arriving |
 | `V2` | one | Qwen3-VL-8B-Instruct | New pictures and repeated questions |
-| `L1` | one | Qwen3-0.6B | 20 logprobs per token |
+| `L1` | one | Qwen3-0.6B, or SmolLM2-360M on small GPUs | 20 logprobs per token |
 | `B1` | all | Qwen2.5-7B-Instruct-1M | 100,000 cached tokens and a short new part |
 
 `B3` to `B5` use more models, which `mkmachine.py` does not list. Add them to its table first.
