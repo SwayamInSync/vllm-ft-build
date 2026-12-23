@@ -1,0 +1,210 @@
+# vllm-ft patch log
+
+Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 December 2026 by reading every diff. **Update it in the same sitting as any code change**, then run `python3 patch_log_check.py`, which fails if a changed file, option or patch file is missing here.
+
+**In short:** 35 changes that are active, 1 that is switched off, and 2 that only serve profiling. Eight were removed on 23 December 2026. On top come patches to five dependencies.
+
+- **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), in `env/ft/vllm` after `repro/build_ft.sh`.
+- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 52 commits on top of the base. **Each commit is one patch** in [`patches/vllm/`](../patches/vllm/) with the same number, so "patch 0035" is also the 35th commit. The entries below name the patches they consist of.
+- **On GitHub** since 23 December 2026. How to build and test it: [`repro/README.md`](../repro/README.md).
+- **New work:** one commit per patch. Then run `make_patches.sh` in `patches/`, which writes the files again from the commits.
+- `FT_BACKLOG.md`, `VLM_PLAN.md`, the H200 result folders and `patches/old/`, named below, are working notes that are not in this repository. The R and P numbers come from that backlog.
+- **Authors:** Amineh Dadsetan (FT-01, FT-02), Neil Schemenauer (FT-03, FT-04, FT-10 and ten of the Triton patches), SwayamInSync (the rest). Credit all three in the blog.
+- **Effects** come from the 2× RTX 2060 development machine unless they say H200. They show what one change does and are not benchmark results. Those from before 22 December were measured with `torch.compile` off on both sides.
+
+## The path of one request, and which patch does what
+
+1. The connection arrives at one of several API threads, each with its own listening socket (FT-07, FT-19).
+2. The thread checks the request and picks the GPU with the fewest requests, or the one the request asks for (FT-05, FT-09).
+3. A long prompt is hashed on a helper thread, so the engine keeps stepping (FT-20).
+4. The engine thread schedules it. No copy is made, only a reference is passed (FT-05).
+5. A separate model thread runs the step on the GPU (FT-21), with that GPU's own CUDA graphs and compiled code (FT-10, FT-11, FT-12).
+6. An output thread per GPU turns tokens into text with its own tokenizer (FT-06, FT-16) and wakes the waiting API thread safely (FT-13, FT-14, FT-15).
+
+---
+
+## A. Starting vLLM at all
+
+Nothing left here. FT-01 to FT-04 were removed on 23 December 2026, see section K.
+
+## B. One process instead of many
+
+This is the port itself.
+
+| ID | What it does | Why | Measured effect | State | Where |
+|---|---|---|---|---|---|
+| FT-05 | **Runs the engines inside the server process.** One engine thread per GPU. Requests and results are passed by reference through queues, with one shared, live count of what runs where. Per-step data that vLLM keeps in a global variable becomes per-thread | Stock sends every request and result between processes | The scout's H200 results are the effect of the whole design: up to 1.74 times stock on long cached prompts, even splits over two GPUs (15–16 requests on each, stock 13 and 18) | on | patches 0006, 0051, 0052; `v1/engine/async_inproc_client.py`, `async_llm.py` |
+| FT-06 | **One output thread per GPU** turns tokens into text and logprobs, instead of the event loop | One Python loop could not keep up with two GPUs. A thread pool was tried first and lost to stock's layout on logprobs, about 30 against 44 req/s (FT-27) | In July it turned that loss into a lead in token gaps. Not measured alone since | on with two or more GPUs | patches 0006, 0051, 0052; `v1/engine/ft_sharded_frontend.py` |
+| FT-07 | **Several API threads share the same engines.** Each has its own event loop and HTTP server. Any number of GPUs works | One API thread was the limit. The first version needed exactly two GPUs | One GPU, 1 → 4 threads, 8 → 1: 1,376 → 4,907 req/s | on | patches 0015, 0016, 0036, 0052; `ft_threaded_api_server.py`, `launcher.py`, `api_server.py`, `cli/serve.py` |
+| FT-08 | **Starts like stock.** `--data-parallel-size` and `--api-server-count` give that many engines and API threads, with every optimization on. Falls back to processes, with a warning, for what one process cannot do: tensor or pipeline parallelism, several machines, external load balancers, gRPC, elastic expert parallelism, the Rust frontend | Options had to be set by hand | — | on. `VLLM_FT_INPROC=0` turns the whole design off | patches 0037, 0052; `vllm/ft_config.py` |
+| FT-09 | A request can choose its GPU (`X-data-parallel-rank`), as on stock. Related scoring requests stay on one GPU | With two GPUs such requests were refused | Same answers and errors as stock | on | patch 0034; `input_processor.py`, `async_inproc_client.py` |
+
+## C. Two GPUs in one process
+
+Stock has one GPU per process, so vLLM and PyTorch keep some GPU state once per process.
+
+| ID | What it does | Why | State | Where |
+|---|---|---|---|---|
+| FT-10 | Compiled code is cached per GPU | One engine loaded code compiled for the other GPU: "invalid argument" | on. Needed for vLLM's default `torch.compile` | patch 0003; `compilation/backends.py`, `compilation/decorators.py` |
+| FT-11 | CUDA graphs are tracked per GPU | Starting the second engine deleted the first one's graphs, and the server crashed when serving | on | patches 0008, 0031; `compilation/cuda_graph.py`, `compilation/breakable_cudagraph.py`, `worker/gpu_model_runner.py` |
+| FT-12 | Each engine captures its graphs on its own GPU stream, in the newer model runner | The second engine captured on the first GPU's stream, so Qwen3 could not start on two GPUs | on. Found by the H200 run | patch 0032; `worker/gpu/cudagraph_utils.py` |
+| FT-33 | Picks the right picture cache when several engines share the process | With two GPUs and `--api-server-count 1`, vLLM thought there was one engine and used its "you already have this picture" shortcut. The second engine did not have it, so every picture request failed (24 of 24) and the engine died. The default start, one API thread per GPU, was not affected | on. Fixed 22 December: 24 of 24 answered, like stock | patches 0040, 0051; `multimodal/registry.py` |
+
+## D. Races the GIL used to hide
+
+| ID | What it does | Why | Measured effect | State | Where |
+|---|---|---|---|---|---|
+| FT-13 | A lock around each request's pending output | An output thread and an API thread changed it at the same time, and the server crashed under load | — | on | patch 0009; `output_processor.py` |
+| FT-14 | An API thread is no longer woken for output that is already gone | It then spun at full speed until the next token and blocked every other stream on that thread | Longest stall in a small test 51.9 → 1.4 ms. First token at LP20 with 128 requests: 24% sooner | on | patch 0023; `output_processor.py` |
+| FT-15 | A lock per output thread, complete clean-up of finished requests, and a stop signal to the engine when a stop string is found | Adding and removing requests raced with output, and an engine kept generating after a stop string | — | on | patch 0016; `ft_sharded_frontend.py`, `async_llm.py` |
+
+## E. Speed
+
+| ID | What it does | Why | Measured effect | State | Where |
+|---|---|---|---|---|---|
+| FT-16 | **Each output thread has its own tokenizer copy** | All threads borrowed tokenizers from one queue, once per token | +23.6% throughput at LP20, 256 requests | on | patches 0012, 0033; `tokenizers/hf.py` |
+| FT-17 | **Shared Python objects are made "immortal" at start-up,** about 146,000 functions and descriptors | Without the GIL, threads that touch the same object slow each other down by updating its reference count. A workaround for a CPython problem, see part 2 | +4–6% in eager mode | on | patch 0029; `v1/engine/ft_immortal.py` |
+| FT-18 | **Token ranks for logprobs are counted by a small GPU kernel** instead of a `torch.compile` helper | Each call to that helper stopped every Python thread twice. A workaround for a PyTorch and CPython problem, see part 2 | LP20, 128 requests, FT ÷ stock: 1.12 → 1.26 | on | patch 0025; `sample/ops/logprobs.py` |
+| FT-19 | Each API thread listens on its own socket, so connections spread evenly | One thread could end up with almost all connections | Even split. No clear change in throughput | on | patch 0024; `ft_threaded_api_server.py` |
+| FT-20 | **Long prompts are hashed on helper threads,** four per GPU, from 2,048 tokens | The engine thread hashed 100K tokens itself, about 11 ms in which nothing else ran on that GPU | 100K cached + 128 → 16: 49 → 89 req/s | on | patch 0035; `async_inproc_client.py`, `core.py` |
+| FT-21 | **A separate thread runs the model,** so the next step is scheduled while the current one runs. It stays awake for 50 ms after each step | Scheduling and running took turns on one thread. While it slept, its CPU core slowed down | 128 → 128 with a one-layer model: 451 → 708 req/s. Eager +2–4%. Staying awake: first token 24.8 → 15.1 ms | on, except with speculative decoding | patch 0030; `executor/uniproc_executor.py` |
+| FT-27 | **With one API thread, a pool of up to 8 threads per GPU turns tokens into text and logprobs** | FT-06 gives each GPU one output thread, and none with a single GPU. One thread could not keep up with logprobs | H200, 20 logprobs, one GPU: 27.7 → 39.2 requests per second, in a longer repeat 28.0 → 40.7, slowest 1% of token gaps 1,019 → 396 ms. Costs CPU: 1.9 → 5.6 cores. No change without logprobs. RTX 2060, 20 logprobs: +21% at 64, +39% at 128 and +23% at 256 requests with one GPU, +9%, +42% and +70% with two. In July it was 30% slower than without it (two GPUs, 256 requests). FT-16 and FT-17 came later | on with one API thread since 23 December. Off with several, where it doubles the CPU use for no clear gain. `VLLM_FT_THREADED_OUTPUT=0` turns it off | patches 0006, 0049, 0050; `v1/engine/output_processor.py`, `ft_config.py` |
+
+## F. Keeping the GIL off
+
+One library that does not declare support for running without the GIL switches it back on for the whole process.
+
+| ID | What it does | State | Where |
+|---|---|---|---|
+| FT-22 | vLLM's own C++ modules declare that they do not need the GIL | on | patch 0026; `csrc/core/registration.h` |
+| FT-23 | Hides three optional libraries that would turn it on (`cutlass`, `cudnn`, `cv2`) | on. To solve properly before Blackwell and video input | patch 0027; `vllm/ft_gil_guard.py`, `vllm/__init__.py` |
+| FT-24 | Loads the gRPC trace exporter and `fastsafetensors` only when they are used | on | patch 0028; `tracing/otel.py`, `model_loader/weight_utils.py` |
+
+## G. Written, measured, and left off
+
+| ID | Option | What it does | Why it is off |
+|---|---|---|---|
+| FT-29 | `VLLM_FT_FILLMASK_THRESHOLD` | Fills grammar masks for structured output in parallel, for smaller batches | 3.5–7 times faster in isolation. Its answers were checked (12 of 12 valid JSON), its speed in a server was not. **Worth a test** |
+
+Code: FT-29 in patch 0007 (`structured_output/__init__.py`).
+
+### Every option and its default
+
+`ft_config.py` sets the defaults when the GIL is off. An environment variable that is already set wins.
+
+| Option | Default | Belongs to |
+|---|---|---|
+| `VLLM_FT_INPROC` | 1 | FT-05, FT-08. 0 gives stock's process layout |
+| `VLLM_FT_INPROC_ENGINES` | `--data-parallel-size` | FT-05 |
+| `VLLM_FT_API_THREADS` | `--api-server-count` | FT-07 |
+| `VLLM_FT_FRONTEND_SHARDS` | one per GPU, none with a single GPU | FT-06 |
+| `VLLM_FT_THREADED_OUTPUT` | 1 with one API thread, else 0 | FT-27 |
+| `VLLM_FT_OUTPUT_THREADS` | 8 per GPU, fewer on small machines | FT-27 |
+| `VLLM_FT_OUTPUT_MIN_BATCH` | 16. Smaller batches stay on one thread | FT-27 |
+| `VLLM_FT_TOKENIZER_THREADLOCAL` | 1 | FT-16 |
+| `VLLM_FT_IMMORTALIZE` | 1 | FT-17 |
+| `VLLM_FT_PREHASH_THREADS` | 4 per GPU. 0 turns it off | FT-20 |
+| `VLLM_FT_PREHASH_MIN_TOKENS` | 2048 | FT-20 |
+| `VLLM_FT_MODEL_THREAD` | 1, and 0 with speculative decoding | FT-21 |
+| `VLLM_FT_MODEL_THREAD_POLL_MS` | 50 | FT-21 |
+| `VLLM_FT_ALLOW_GIL_MODULES` | 0 | FT-23. 1 stops hiding the three libraries |
+| all others | off | sections G and H |
+
+FT-10, FT-11, FT-12, FT-13, FT-14, FT-15, FT-18 and FT-19 have no switch.
+
+## H. Profiling only
+
+No effect unless profiling is on.
+
+| ID | What it does | Where |
+|---|---|---|
+| FT-31 | Records how long every hand-over between processes or threads takes, on stock's layout and ours (`VLLM_TRACE_OUTPUT_STAGES` adds detail) | patches 0013, 0014, 0017, 0018, 0019, 0021, 0022; `profiler/ipc_trace.py`, `shm_broadcast.py`, `profile/api_router.py`, `core.py`, `core_client.py`, `output_processor.py`, `multiproc_executor.py` |
+| FT-32 | One profiler for the whole process, CPU and GPU (`VLLM_FT_PROFILE_PROCESS_WIDE`) | patches 0017, 0020; `async_llm.py`, `ft_threaded_api_server.py` |
+
+## I. Patches to dependencies
+
+All versions equal stock's, except `tokenizers`.
+
+| Package | What was changed | Patch |
+|---|---|---|
+| Triton 3.6.0 | 13 changes in use, one more for its tests. Ten by Neil Schemenauer add locks where two threads could compile or launch the same kernel at once. Three are ours: declare that the GIL is not needed, fix a deadlock in the first of Neil's locks, and load compiled launchers one at a time | [`patches/triton-3.6.0/`](../patches/triton-3.6.0/) `0001`–`0014` |
+| flash-attention | Builds on Python 3.14 (Neil Schemenauer), and declares that the GIL is not needed | [`patches/flash-attention/`](../patches/flash-attention/) `0001`, `0002` |
+| openai-harmony 0.0.8 | Declares that the GIL is not needed | [`patches/openai-harmony/`](../patches/openai-harmony/) `0001` |
+| cudnn-frontend 1.18.0 | Build fix only: it was built for the wrong Python | [`patches/cudnn-frontend/`](../patches/cudnn-frontend/) `0001` |
+| opencv-python 5.1.0.95 | Build fix only, for free-threaded Python | [`patches/opencv-python-headless/`](../patches/opencv-python-headless/) `0001` |
+| tokenizers | 0.23.1 instead of stock's 0.22.2, unpatched. The first release that is safe without the GIL. The version limit in transformers is relaxed for it | — |
+| grpcio, fastsafetensors, tilelang | Rebuilt for free-threaded Python, unpatched | — |
+
+## J. Known problems that need a patch
+
+| Backlog | Problem | Plan |
+|---|---|---|
+| R14 | **Garbage collection can freeze the server for seconds** at very high request rates. FT only | first to fix |
+| R15 | The first output token of a long prompt decodes the whole prompt again, about 30 ms at 100K tokens. Stock 0.22.1 has it too, and vLLM 0.35.0 has fixed it | port upstream's fix |
+| R18 | One thread prepares all pictures of an API thread, and memory faults slow it down with large pictures | several threads |
+| R34 | The fork's "editable" install costs it 3 to 4% in one case | `repro/build_ft.sh` now installs it as a normal package, to be measured on the next H200 run |
+| R11 | API threads slow each other down on shared objects, more than FT-17 covers | part 2, in CPython |
+| P2-0 | Eager mode is 13–18% behind stock | part 2, mostly PyTorch and CPython |
+
+## J2. Six bugs fixed on 23 December 2026
+
+Found by comparing every patch with stock's path. Before and after numbers are in [FT_BACKLOG.md](FT_BACKLOG.md). All in patch 0051.
+
+| ID | What it does | Fixes | Where |
+|---|---|---|---|
+| FT-34 | The engine hands the model thread its own copy of the grammar masks | R19 | `structured_output/__init__.py` |
+| FT-35 | A request that cannot be prepared fails alone, as on stock. In one process the picture cache is no longer mirrored, so it cannot go out of step. This replaces FT-33's rule | R20 | `async_inproc_client.py`, `multimodal/registry.py` |
+| FT-36 | Each API thread has its own HTTP session for fetching pictures, audio and video | R21 | `connections.py` |
+| FT-37 | Requests with several answers: an abort reaches all answers on all GPUs, the last piece is queued last, and nothing is kept afterwards | R22, R23 | `ft_sharded_frontend.py`, `output_processor.py`, `parallel_sampling.py`, `async_llm.py` |
+| FT-38 | Shutdown lets running requests finish within `--shutdown-timeout`, or aborts them, before any thread stops | R24 | `async_inproc_client.py`, `async_llm.py`, `ft_sharded_frontend.py` |
+
+## J3. Nine bugs fixed on 23 December 2026
+
+The bugs in special setups, monitoring and administration, R25 to R33, plus what a review of the fixes found. Before and after are in [FT_BACKLOG.md](FT_BACKLOG.md). All in patch 0052.
+
+| ID | What it does | Fixes | Where |
+|---|---|---|---|
+| FT-39 | **Streaming input:** a session stays on its engine until the scheduler says it has ended, and the engine works on its own copy of the prompt. A chunk sent after one that failed is answered | R25 | `async_inproc_client.py`, `ft_sharded_frontend.py` |
+| FT-40 | **Scratch memory, extra streams and the sleep mode allocator exist once per GPU.** Mixture-of-experts models and sleep mode now work with two GPUs in one process | R26 | `worker/workspace.py`, `torch_utils.py`, `lora/layers/utils.py`, `attention/backends/flashinfer.py`, `flashinfer_mla_sparse.py`, `mm_encoder_attention.py`, `cumem.py` |
+| FT-41 | **More options fall back to processes:** expert parallelism, Ray, micro-batching, cache transfer and offloading, NUMA binding, and the torch profiler without the front end on two GPUs. LoRA, load tracking and KV events now work in one process. Loading LoRA adapters at run time is refused with several API threads, as on stock | R27 | `ft_config.py`, `ft_threaded_api_server.py`, `async_inproc_client.py` |
+| FT-42 | **Statistics, `/metrics` and tracing are complete** with any number of API threads and GPUs. All API threads share one set of metrics, and a thread of its own writes them. `--disable-log-stats` is no longer forced | R28, R30 | `async_inproc_client.py`, `async_llm.py`, `ft_sharded_frontend.py`, `instrumentator/metrics.py` |
+| FT-43 | A context length that vLLM shortens by itself reaches every API thread | R29 | `async_inproc_client.py` |
+| FT-44 | **Administration calls** (sleep, pause, cache resets, LoRA, weight updates) run between two steps on every engine, with stock's own code. They work from any API thread. One torch profiler records the whole process, where two used to collide | R31 | `async_inproc_client.py`, `async_llm.py`, `api_server.py` |
+| FT-45 | The port opens when all API threads are ready, and every thread's start-up error is logged | R32 | `launcher.py`, `ft_threaded_api_server.py` |
+| FT-46 | Each output thread copies its tokenizer at start-up, not in the first large batch. Eight picture loading threads per API thread, as on stock. An engine with nothing to run waits 1 ms instead of spinning | R33 | `output_processor.py`, `ft_sharded_frontend.py`, `media/connector.py`, `async_inproc_client.py` |
+
+## K. Removed on 23 December 2026
+
+The fork without them is as fast on the H200 and gives stock's answers ([RESULTS.md](h200_vlm_20261223/RESULTS.md), section 5). They are still in the commit history, and each was taken out by a patch of its own.
+
+| ID | What it did | Why it went | Was in |
+|---|---|---|---|
+| FT-01 | Qwen2-VL loaded its slower image processor | written for transformers 4.57.1. Stock works without it on the same package versions | patch 0001, removed by 0041; `models/qwen2_vl.py` |
+| FT-02 | Qwen2 models started without a field in their config | our transformers has the field | patch 0002, removed by 0042; `models/qwen2.py` |
+| FT-03 | Fell back to PyTorch's sampler without FlashInfer | FlashInfer is installed on both sides. **Needed again if it ever is not** | patch 0004, removed by 0043; `topk_topp_sampler.py` |
+| FT-04 | Loaded `mistral_common` only when used | it is installed on both sides. **Needed again if it ever is not** | patch 0005, removed by 0044; `tool_parsers/streaming.py` |
+| FT-25 | `VLLM_FT_BLOCKING_CUDA_EVENT`: the engine thread slept while waiting for the GPU copy | no gain, and the CPU saving seen on the RTX 2060s is not there on the H200 | patch 0007, removed by 0045; `gpu_model_runner.py` |
+| FT-26 | `VLLM_FT_SERIALIZE_SHARDS`: built streamed chunks on a thread pool | mostly worse: token gaps 19–40% longer | patches 0007, 0011, removed by 0046; `ft_serialize.py`, `completion/serving.py`, `chat_completion/serving.py` |
+| FT-28 | `VLLM_FT_COORD_ROUTING`, `VLLM_FT_FRONTEND_BACKLOG_WEIGHT`, `VLLM_FT_INPUT_DRAIN_MAX`: routed by estimated work | 6% in the first test, nothing in a longer repeat | patch 0038, removed by 0047; `async_inproc_client.py`, `ft_sharded_frontend.py` |
+| FT-30 | `VLLM_FT_PROFILE_FRONTEND_ONLY`: profiled only the frontend | FT-32 profiles the whole process | patch 0010, removed by 0048; `async_llm.py` |
+
+## Tests
+
+`tests/v1/engine/test_ft_inproc.py` (patch 0039, extended by 0040, 0047 and 0050 to 0052), 75 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27 and FT-33 to FT-46. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other change has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
+
+## Change history
+
+| Date | Change |
+|---|---|
+| Feb 2026 | FT-01, FT-02 |
+| Apr–Jun 2026 | FT-03, FT-04, FT-10, Triton patches 1–10 |
+| Jul 2026 | FT-05, FT-06, first version of FT-07, FT-11, FT-13, FT-15, FT-16, FT-25 to FT-27, FT-29, FT-30 |
+| Aug 2026 | FT-28, FT-31, FT-32 |
+| 15–16 Dec 2026 | FT-14, FT-17, FT-18, FT-19, first version of FT-21, FT-22 to FT-24, Triton patches 11–14, the other dependency patches |
+| 22 Dec 2026 | FT-08, FT-09, FT-12, FT-20. FT-07 for any number of GPUs, FT-11 without its switch, FT-21 kept awake and on by default. FT-33 |
+| 22 Dec 2026 | Test of the nine patches that look unused (FT-01 to FT-04, FT-25 to FT-28, FT-30) prepared, see [VLM_PLAN.md](VLM_PLAN.md) section 5. A copy of the fork without them is in `/work/vllm-ft-aligned/without9`, made by `patches/old/remove9.py` and saved as `old/remove-9-unused-patches.patch`. Nothing removed from the fork yet |
+| 23 Dec 2026 | H200 result, see [RESULTS.md](h200_vlm_20261223/RESULTS.md): the fork without the nine is as fast and gives the same answers. FT-27 is worth keeping. The other eight can go |
+| 23 Dec 2026 | **The eight removed** (user's yes). 31 tests pass. Checked against stock on the development machine: text on both GPUs 16 of 16 each, pictures 22 of 22, 20 logprobs 10 of 10 one at a time with FT-27 off and on |
+| 23 Dec 2026 | **FT-27 on by default with one API thread,** first for one GPU, then for any number after tests on the RTX 2060s. A bug in it was fixed first: it built each request's first output before storing the cached-token count and the routed experts, so streams would have reported no cached tokens with 16 or more requests running. The H200 numbers are from before this fix, which moves two assignments |
+| 23 Dec 2026 | **FT-34 to FT-38: six bugs fixed** (R19 to R24). 44 tests, each fix has one that fails without it. No change in speed, see [FT_BACKLOG.md](FT_BACKLOG.md) |
+| 23 Dec 2026 | **FT-39 to FT-46: nine bugs fixed** (R25 to R33), 75 tests, checked on real servers against stock. **All work committed,** one commit per patch |
