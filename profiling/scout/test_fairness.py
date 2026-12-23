@@ -20,6 +20,10 @@ check("a speed variable on stock", cmd("P4", env={"VLLM_USE_DEEP_GEMM": "0"}), "
 check("an allocator preloaded on stock", cmd("P4", env={"LD_PRELOAD": "libtcmalloc.so"}), "LD_PRELOAD")
 try: runner.config("P4x"); check("runner accepts P4x", [], "refused")
 except ValueError: check("runner refuses P4x", ["refused"], "refused")
+for bad in ("P4 -s", "P4 -x", "P2 +p"):
+    try: runner.config(bad); check(f"runner accepts {bad}", [], "refused")
+    except ValueError: check(f"runner refuses {bad}", ["refused"], "refused")
+check("a fork variant has stock's options", cmd("FT4 -s"), None)
 
 tmp = Path(tempfile.mkdtemp())
 def logs(name, side, *swap):

@@ -58,15 +58,21 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
         "6 questions about 4 screenshots, c32, at once": pics(64, 32, 32, 4, "1920x1080", turns=6), "6 questions about 4 screenshots, c32, one by one": pics(64, 32, 32, 4, "1920x1080", turns=6) | dict(arrive=3.2)}, 35, 3),
     "L1bench": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"vllm bench: 1K > 256, 20 logprobs, c64": bench(0, 1024, 256, 64, 1600, logprobs=20, warm=64),
                                                                      "20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 35, 2),  # one GPU. One client process may be too slow for the tool here: see "limited"
+    # What FT-47 and FT-48 bring: the fork as it is, with both off (-s), with as many tokenizing threads as API threads (-x), with 8 picture threads (+p).
+    "B1share": (["7B-1M"], ["P4", "P8", "FT4", "FT8", "FT4 -s", "FT8 -s", "FT4 -x"], {
+        "vllm bench: 100K shared prefix + 128 > 16, c32": bench(100 * K, 128, 16, 32, 600), "100K cached + 128 > 16, c32": cell(100 * K, 128, 16, 32, range=V), "32>1 c256": cell(0, 32, 1, 256, range=V)}, 30, 3),
+    "V1share": (["VL8B"], ["P2", "P8", "FT2", "FT8", "FT2 -s", "FT8 -s", "FT2 +p"], {
+        "vllm bench: 1 picture of 1280x720, 64 > 16, c64": bench(0, 64, 16, 64, 1200, images=1, image_size="1280x720"),
+        "6 questions about 1 picture, c64": pics(64, 32, 64, 1, "mix", turns=6), "6 questions about 4 screenshots, c32": pics(64, 32, 32, 4, "1920x1080", turns=6)}, 35, 3),
 }
 ONE_GPU = ("V2", "L1", "L1bench")
 
 
 def config(name):
-    """Plan name to (python, environment, arguments). FT only: h1 is one hash thread per engine, -h and -m switch an option off."""
-    m = re.fullmatch(r"(P(?=\d+$)|FT-MP|FT)(\d+)(h1)?( -h)?( -m)?", name)
+    """Plan name to (python, environment, arguments). FT only: h1 is one hash thread per engine, -h, -m and -s switch an option off, -x and +p set the threads that API servers share."""
+    m = re.fullmatch(r"(P(?=\d+$)|FT-MP|FT)(\d+)(h1)?( -h)?( -m)?( -s| -x| \+p)?", name)
     if not m: raise ValueError(name)
-    kind, n, h1, no_h, no_m = m.groups()
+    kind, n, h1, no_h, no_m, shared = m.groups()
     args = ["--api-server-count", n]
     # DeepGEMM would turn the GIL back on; it only serves FP8 and DeepSeek models, none of which are benchmarked
     env = {} if kind == "P" else {"PYTHON_GIL": "0", "VLLM_USE_DEEP_GEMM": "0", "FLASHINFER_WORKSPACE_BASE": str(FT_DIR / "fi-workspace")}
@@ -74,6 +80,7 @@ def config(name):
     if h1: env["VLLM_FT_PREHASH_THREADS"] = "h1"  # one per engine, filled in by serve_cmd
     if no_h: env["VLLM_FT_PREHASH_THREADS"] = "0"
     if no_m: env["VLLM_FT_MODEL_THREAD"] = "0"
+    env |= {None: {}, " -s": {"VLLM_FT_ENCODE_THREADS": "0", "VLLM_FT_MM_THREADS": "0"}, " -x": {"VLLM_FT_ENCODE_THREADS": n}, " +p": {"VLLM_FT_MM_THREADS": "8"}}[shared]
     return (STOCK if kind == "P" else FT), env, args
 
 

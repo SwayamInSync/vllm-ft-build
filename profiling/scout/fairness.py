@@ -148,7 +148,9 @@ def check_run(out):
         block, rest = f.name.split(".", 1); m = re.fullmatch(r"(.+)\.([^.]+)\.r(\d+)\.log", rest); name = m[2]; logs[block, m[1], m[3], name] = f
         head = json.loads(f.open().readline()); bad += check_command(name, head["cmd"], head["env"]) + check_loaded(name, f)
     for (b, model, rep, name), f in logs.items():
-        if re.fullmatch(r"P\d+", name) and (g := logs.get((b, model, rep, "FT" + name[1:]))): bad += [f"{b} {model} r{rep}: {x}" for x in check_pair(name, f, "FT" + name[1:], g)]
+        if not re.fullmatch(r"P\d+", name): continue
+        for (*k, other), g in logs.items():  # variants of the fork, such as FT4-s, too
+            if k == [b, model, rep] and re.match(rf"FT{name[1:]}(?!\d)", other): bad += [f"{b} {model} r{rep}: {x}" for x in check_pair(name, f, other, g)]
     res = [json.loads(x) for x in (out / "results.jsonl").read_text().splitlines()] if (out / "results.jsonl").exists() else []
     return sorted(set(bad)) + check_results(res), len(logs), len(res)
 
