@@ -138,7 +138,8 @@ async def send(s, data, stream=True, rank=None):
 
 
 def session(limit=0):
-    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=limit), timeout=aiohttp.ClientTimeout(total=a.timeout), read_bufsize=2**20)
+    # The server closes a connection after 5 idle seconds (vLLM's default). Dropping it earlier avoids sending a request into one that is just closing.
+    return aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=limit, keepalive_timeout=4), timeout=aiohttp.ClientTimeout(total=a.timeout), read_bufsize=2**20)
 
 
 async def warm():
