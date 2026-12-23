@@ -194,7 +194,7 @@ def main():
                             few = up(max(c["c"], 2 * m["client_procs"]))
                             warm = client(m, srv, c, few, 900 + i, "warm")  # untimed: compiles kernels, fills the prefix cache
                             if k not in plan:
-                                w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size"); 
+                                w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size")
                                 if w["failed"]: say("FAILED", tag, x, w["error"][:300], "see", srv.log); return 1
                                 rate = (w.get("steady") or w)["req_s"] / c["batch"]
                                 plan[k] = up(max(c["c"] * (4 if c["out"] >= 1000 else 10), round(rate * window))); plan_f.write_text(json.dumps(plan, indent=1))
