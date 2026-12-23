@@ -79,6 +79,12 @@ triton_wheel() {  # release 3.6.0, stock's version, with 14 thread-safety patche
     rm -rf "$FT_DIR/triton-home" "$SRC/triton"
 }
 
+dependencies() {
+    local f w=(); for f in "$WHEELS"/*.whl; do case ${f##*/} in vllm-*) ;; *) w+=("$f") ;; esac; done
+    uv pip install --python "$PY" --no-deps "${w[@]}"
+    "$PY" "$REPO/fixup-env.py"
+}
+
 fork_source() {
     checkout flash-attention https://github.com/vllm-project/flash-attention.git bce29425653ec0fbc579d329883030e832d15ada
     git -C "$SRC/flash-attention" submodule update -q --init --depth 1 csrc/cutlass
@@ -103,7 +109,7 @@ fork_build() {
 step python_env python_env
 step small_wheels small_wheels
 step triton_wheel triton_wheel
-step dependencies bash -c 'uv pip install --python "$0" --no-deps $(ls "$1"/*.whl | grep -v /vllm-) && "$0" "$2"/fixup-env.py' "$PY" "$WHEELS" "$REPO"
+step dependencies dependencies
 step fork_source fork_source
 rm -f "$DONE"/fork_build_$([ $MODE = dev ] && echo package || echo dev)  # one install replaces the other
 step fork_build_$MODE fork_build
