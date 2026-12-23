@@ -6,3 +6,4 @@ build.log
 __pycache__/
 *.pyc
 .pytest_cache/
+!scout/testdata/*.log

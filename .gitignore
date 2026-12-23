@@ -1,2 +1,6 @@
 /cache
 /third_party
+/env
+/.ccache
+/uv.lock
+*.egg-info/
