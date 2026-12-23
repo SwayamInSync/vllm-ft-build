@@ -1,0 +1,97 @@
+# Reproduce vllm-ft
+
+vllm-ft is vLLM 0.22.1 changed to run on free-threaded Python: the API servers and the engines are threads of one process, where stock vLLM uses separate processes. These scripts build both sides at the same package versions, check them, and compare them.
+
+| | Stock | vllm-ft |
+|---|---|---|
+| vLLM | 0.22.1 from PyPI, untouched | [branch `vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), 52 commits on 0.22.1 |
+| Python | CPython 3.14.6 with the GIL | CPython 3.14.6 free-threaded, GIL off |
+| Packages | as `pip install vllm==0.22.1` gives them, pinned in [`packages.txt`](packages.txt) | the same versions, except tokenizers 0.23.1 (stock's 0.22.2 is not thread-safe) |
+| Installed as | a package | a package |
+
+What each of the 52 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_LOG.md). The same commits are kept as files in [`patches/vllm`](../patches/vllm).
+
+## 1. What you need
+
+- Linux on x86-64 with one or more NVIDIA GPUs. An H200 or another GPU with FlashAttention support for benchmarks, any recent one for the checks.
+- The CUDA 13 toolkit in `/usr/local/cuda`, or set `CUDA_HOME`.
+- [uv](https://docs.astral.sh/uv/) and [Rust](https://rustup.rs/). uv downloads both Pythons.
+- `apt-get install -y git curl patch build-essential pkg-config libnuma-dev ccache`. ccache is optional.
+- About 45 GB of free disk while building, and 8 GB of memory per compile job. The number of jobs is chosen from the memory.
+
+## 2. Build
+
+```bash
+git clone -b ft-inproc-serving https://github.com/SwayamInSync/vllm-ft-build.git
+```
+
+```bash
+cd vllm-ft-build && ./repro/build_stock.sh && ./repro/build_ft.sh
+```
+
+Everything goes into `env/stock` and `env/ft`. Set `STOCK_DIR` or `FT_DIR` for other places. The GPU code is compiled for the GPUs in the machine. To build for another type, set `TORCH_CUDA_ARCH_LIST`, for example `9.0` for an H200.
+
+`build_stock.sh` ends by comparing every file with the checksums of its package. `build_ft.sh` ends by checking the package versions, that the installed fork equals its source commit, and that no module turns the GIL on.
+
+With empty caches the fork took 35 minutes on 64 CPU threads and 251 GB of memory, for one GPU type. It compiles Triton, eight smaller packages and vLLM's own GPU code. Running the script again continues where it stopped.
+
+## 3. Test
+
+```bash
+./repro/run_tests.sh
+```
+
+These are the fork's own 75 tests, on the CPU. To compare the features around plain requests (metrics, traces, LoRA, sleep, pausing, streaming input), see [`profiling/checks`](../profiling/checks).
+
+## 4. Compare with stock
+
+```bash
+cd profiling/scout && P=../../env/stock/.venv/bin/python
+```
+
+```bash
+$P mkmachine.py machine.json --models 0.6B,VL8B --download
+```
+
+```bash
+$P equiv_mm.py machine.json 0.6B out/answers --text-only
+```
+
+```bash
+$P runner.py machine.json out/run --blocks L1,V1,V2 && $P pairs.py out/run
+```
+
+On a small GPU, `--models 0.6B --kv-gb 2 --max-len 8192` is enough to compare the answers.
+
+`equiv_mm.py` checks that both sides give the same answers. `runner.py` times them and refuses to start if stock is not exactly as shipped or if the two sides differ in any setting. [`profiling/scout/README.md`](../profiling/scout/README.md) explains the workloads and the rules.
+
+## 5. Run a server
+
+```bash
+PYTHON_GIL=0 VLLM_USE_DEEP_GEMM=0 FLASHINFER_WORKSPACE_BASE=$PWD/env/ft/fi-workspace env/ft/.venv/bin/vllm serve Qwen/Qwen3-0.6B
+```
+
+The normal vLLM options apply. `--data-parallel-size` sets the number of GPUs and `--api-server-count` the number of API threads. DeepGEMM is switched off because its module turns the GIL on; only FP8 and DeepSeek models use it.
+
+## 6. Change the fork
+
+```bash
+./repro/build_ft.sh --dev
+```
+
+This installs the fork from `env/ft/vllm`, so that Python changes take effect at once. One commit is one patch. After a commit:
+
+1. Run `patches/make_patches.sh`. It writes the patch files again and checks that they rebuild the fork.
+2. Describe the change in `profiling/PATCH_LOG.md` and run `python3 profiling/patch_log_check.py`.
+3. Compare the speed of the builds before and after with `profiling/checks/speed.py`.
+4. Push the fork's branch, then put its new commit into `FORK_COMMIT` in `repro/build_ft.sh`.
+
+Run `build_ft.sh` without `--dev` again before measuring. The results are measured with the package, installed as stock is.
+
+## Known limits
+
+- At very high request rates garbage collection can stop the fork's server for seconds. Stock does not have this problem. It is the next thing to fix.
+- With one API thread and new, large pictures the fork is slower than stock, because one thread prepares all pictures.
+- Eager mode (`--enforce-eager`) is slower than stock.
+- Expert parallelism, Ray, micro-batching, KV transfer and KV offloading fall back to stock's process layout.
+- cuDNN, CuTe-DSL and OpenCV are hidden while the GIL is off, because their modules would turn it on.

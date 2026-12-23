@@ -1,0 +1,8 @@
+# Packages without a wheel for free-threaded CPython 3.14, built from their PyPI source releases: file, sha256, URL.
+tokenizers-0.23.1.tar.gz 1feeeadf865a7915adc25445dea30e9933e593c31bb96c277cee36de227c8bfa https://files.pythonhosted.org/packages/c1/60/21f715d9faba5f5407ff759472ade058ec4a507ad62bcea47cb847239a73/tokenizers-0.23.1.tar.gz
+tilelang-0.1.9.tar.gz 287f727c913bb648fcf6c1968809ba3390e55eeed257a5c6bb9a80bc05966af4 https://files.pythonhosted.org/packages/56/70/5051f65821baa30a3d61fc48f8ba10c776490315e8c90f82559b92089756/tilelang-0.1.9.tar.gz
+grpcio-1.86.1.tar.gz 46458eb6eb1e12552f14fd6ef2d69cab1829828072553d41feb0ba4ec0128ce8 https://files.pythonhosted.org/packages/2a/74/da73092a5af63c4b799df7c4062f6523b1a0a934fccdede1cbc2c0445a31/grpcio-1.86.1.tar.gz
+fastsafetensors-0.5.0.tar.gz 2532cd58c779035eeadea4f8da8cd4340ba1d4a1a04753946e4f89aed2043c13 https://files.pythonhosted.org/packages/9a/92/1deed9e83a70391666e906c71a6561f23e129b79fb5de05450d77488c258/fastsafetensors-0.5.0.tar.gz
+openai_harmony-0.0.8.tar.gz 6e43f98e6c242fa2de6f8ea12eab24af63fa2ed3e89c06341fb9d92632c5cbdf https://files.pythonhosted.org/packages/3e/92/2d038d096f29179c7c9571b431f9e739f87a487121901725e23fe338dd9d/openai_harmony-0.0.8.tar.gz
+opencv_python_headless-5.1.0.95.tar.gz 9002add14b121b9a0d64dcaff48e5cac69a7987efcf2847f7db075c2d3b9633b https://files.pythonhosted.org/packages/6b/51/33b8c7255f3bdd920d6238aa478faf1e2136d5a51f17d826c13902ca7195/opencv_python_headless-5.1.0.95.tar.gz
+torch_c_dlpack_ext-0.1.5.tar.gz d06f0357d575d22a168cc77acb9020fc4bae30968ceb6718a055dcbe92bacabe https://files.pythonhosted.org/packages/37/de/921b6491efce5c389a5ef9bbed3d2d6660005840dae488124173180859ab/torch_c_dlpack_ext-0.1.5.tar.gz
