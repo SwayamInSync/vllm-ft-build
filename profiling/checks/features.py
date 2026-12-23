@@ -2,7 +2,8 @@
 mixture-of-experts model. Run it for stock and for the fork and compare the two JSON files. Run make_models.py first.
 
 features.py NAME GPUS PORT OUT.json [TREE]: NAME is P<n> or FT<n>, for example FT2 0,1 9000 ft2.json; TREE is another copy of the fork's Python files.
-PART=admin,auto,moe picks parts. OUT.json must be an absolute path. A server needs about 2 GB of memory per GPU."""
+PART=admin,auto,moe picks parts. OUT.json must be an absolute path. A server needs about 2 GB of memory per GPU.
+The first start of the mixture-of-experts model can take many minutes, because FlashInfer compiles its kernels then."""
 import asyncio, collections, json, os, re, signal, socket, subprocess as sp, sys, threading, time, http.server, glob, gzip
 from pathlib import Path
 import aiohttp
@@ -36,7 +37,7 @@ def start(tag, model, args, env):
         try:
             if urllib.request.urlopen(U + "/health", timeout=1).status == 200: break
         except OSError: pass
-        if p.poll() is not None or time.time() - t0 > 240: stop(p); raise RuntimeError(f"{tag} did not start, see {log}")
+        if p.poll() is not None or time.time() - t0 > 1500: stop(p); raise RuntimeError(f"{tag} did not start, see {log}")
         time.sleep(.05)
     out[f"{tag}: port opened before ready"] = f"{time.time() - t0 - opened:.1f} s"; return p
 def stop(p):

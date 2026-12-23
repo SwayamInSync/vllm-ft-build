@@ -95,5 +95,6 @@ Run `build_ft.sh` without `--dev` again before measuring. The results are measur
 - At very high request rates garbage collection can stop the fork's server for seconds. Stock does not have this problem. It is the next thing to fix.
 - With one API thread and new, large pictures the fork is slower than stock, because one thread prepares all pictures.
 - Eager mode (`--enforce-eager`) is slower than stock.
+- With a mixture-of-experts model on several GPUs, stock couples the GPUs and uses another kernel than on one GPU. The fork's engines are independent and use the one-GPU kernel. Name this when comparing such runs.
 - Expert parallelism, Ray, micro-batching, KV transfer and KV offloading fall back to stock's process layout.
 - cuDNN, CuTe-DSL and OpenCV are hidden while the GIL is off, because their modules would turn it on.
