@@ -34,7 +34,8 @@ The blocks are defined at the top of `runner.py`.
 - Prompt counts are set once per workload, on the first setup, and reused for the others.
 - Request number i has the same tokens on every server. Repeats use different tokens, so no run hits a cache filled by an earlier one, except for a prefix that is meant to be cached.
 - Lengths vary between 80 and 100% of the nominal one, equally on both sides. With equal lengths, all streams end and restart together, and first-token time then depends on whether the engines happen to be in phase.
-- Where vLLM's own `vllm bench serve` can express a workload, the `V*bench` blocks use it, unchanged, for both sides. `lcclient.py` covers what it cannot: follow-up questions about the same pictures, long prompts arriving among running streams, token-ID prompts, cache hits and several client processes.
+- Where vLLM's own `vllm bench serve` can express a workload, the `V*bench` blocks use it, unchanged, for both sides. `lcclient.py` covers what it cannot: follow-up questions about the same pictures, long prompts arriving among running streams, cache hits and several client processes.
+- Prompts are text, so tokenizing is part of every measurement. It is work of the server's CPU, and for 100,000 tokens it takes about 0.3 s per request. `text=False` in `runner.py` sends token IDs instead.
 - All connections open at once, as in `vllm bench serve`. Stock's API processes share one listening socket, so a few of them can take most connections, while the fork's threads each have their own. `--arrive` spreads the users out, to show how much of a difference comes from this.
 - Every workload gets an untimed warm-up on every server, and the order of the setups reverses with every repeat.
 - Server and client run on separate physical cores.

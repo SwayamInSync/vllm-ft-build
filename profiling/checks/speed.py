@@ -18,7 +18,7 @@ if o.one:  # one side: FT_DIR says which build
     rows = [list(map(int, l.split(","))) for l in sp.run(["lscpu", "-p=CPU,CORE"], capture_output=True, text=True).stdout.splitlines() if l[0] != "#"]; core = {}
     for cpu, c in rows: core.setdefault(c, []).append(cpu)
     two = "," in gpu; half = [c for i, c in enumerate(core.values()) if two or i % 2 == int(gpu)]; k = max(2, len(half) * 3 // 8); j = lambda x: ",".join(str(n) for c in x for n in c)
-    mdl = {"path": small_model(), "kv_bytes": 1_500_000_000, "max_len": 4096}; m = {"port": 8910 + 40 * int(gpu[0]), "client_procs": 8 if two else 4, "client_cores": j(half[-k:]), "vocab": 49000}
+    mdl = {"path": small_model(), "kv_bytes": 1_500_000_000, "max_len": 4096}; m = {"port": 8910 + 40 * int(gpu[0]), "client_procs": 8 if two else 4, "client_cores": j(half[-k:]), "vocab": 49000, "tokenizer": small_model()}
     s = runner.Server("FT" + o.threads, mdl, gpu, m["port"], j(half[:-k]), f"{out}.{side}.r{rnd}.log")
     try:
         for n in names:

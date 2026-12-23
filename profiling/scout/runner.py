@@ -16,7 +16,8 @@ K = 1000
 GATE = True  # off only for devbox rehearsals with stand-in models, whose results are marked and never tabled
 
 
-def cell(prefix, new, out, c, batch=1, inject=0, range=1): return dict(prefix=prefix, new=new, out=out, c=c, batch=batch, inject=inject, range=range)
+# Prompts are text, so the server tokenizes them, as it does for users and in `vllm bench serve`. text=False sends token IDs, which leaves that work out.
+def cell(prefix, new, out, c, batch=1, inject=0, range=1, text=True): return dict(prefix=prefix, new=new, out=out, c=c, batch=batch, inject=inject, range=range, text=text)
 def pics(new, out, c, images, size, low=0, turns=1, sticky=False): return cell(0, new, out, c, range=.8) | dict(images=images, images_min=low, image_size=size, turns=turns, sticky=sticky)
 
 
@@ -47,10 +48,10 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
     "L1": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 60, 2),  # one GPU
     "V2": (["VL8B"], ["P1", "P4", "FT1", "FT4"], {
         "1 new picture, c32": pics(64, 16, 32, 1, "mix"), "6 questions about 4 screenshots, c16": pics(64, 32, 16, 4, "1920x1080", turns=6)}, 40, 2),
-    # vLLM's own benchmark where it can express the workload (text prompts, so the server tokenizes them), and our client with users arriving at once and one after another.
+    # vLLM's own benchmark where it can express the workload, and our client with users arriving at once and one after another.
     "B1bench": (["7B-1M"], EQUAL, {
         "vllm bench: 100K shared prefix + 128 > 16, c32": bench(100 * K, 128, 16, 32, 600), "vllm bench: 1K > 1K, c64": bench(0, 1024, 1024, 64, 512, warm=64),
-        "token IDs: 100K cached + 128 > 16, c32, at once": cell(100 * K, 128, 16, 32, range=V), "token IDs: 100K cached + 128 > 16, c32, one by one": cell(100 * K, 128, 16, 32, range=V) | dict(arrive=3.2)}, 35, 3),
+        "100K cached + 128 > 16, c32, at once": cell(100 * K, 128, 16, 32, range=V), "100K cached + 128 > 16, c32, one by one": cell(100 * K, 128, 16, 32, range=V) | dict(arrive=3.2)}, 35, 3),
     "V1bench": (["VL8B"], ["P2", "P8", "FT2", "FT8"], {
         "vllm bench: 1 picture of 1280x720, 64 > 16, c64": bench(0, 64, 16, 64, 1200, images=1, image_size="1280x720"),
         "6 questions about 1 picture, c64, at once": pics(64, 32, 64, 1, "mix", turns=6), "6 questions about 1 picture, c64, one by one": pics(64, 32, 64, 1, "mix", turns=6) | dict(arrive=3.2),
@@ -148,8 +149,9 @@ def client(m, srv, c, prompts, seed, tag, raw=""):
     cmd = ["taskset", "-c", m["client_cores"], STOCK, str(HERE / "lcclient.py"), "--port", str(m["port"]), "--model", "m", "--tag", tag, "--prompts", str(prompts), "--seed", str(seed),
            "--engines", str(len(srv.gpus.split(","))), "--procs", str(min(m["client_procs"], c["c"])), "--pgid", str(srv.pgid), "--gpus", srv.gpus, "--vocab", str(m.get("vocab", 49000))]
     for k in ("prefix", "new", "out", "c", "batch", "range"): cmd += [f"--{k}", str(c[k])]
+    if c.get("text") or c.get("images") or c.get("inject_images"): cmd += ["--text", m["tokenizer"]]
     if c.get("images") or c.get("inject_images"):
-        cmd += ["--text", m["tokenizer"], "--images", str(c.get("images", 0)), "--images-min", str(c.get("images_min", 0)), "--image-size", c["image_size"], "--turns", str(c.get("turns", 1)), *["--sticky"] * c.get("sticky", False)]
+        cmd += ["--images", str(c.get("images", 0)), "--images-min", str(c.get("images_min", 0)), "--image-size", c["image_size"], "--turns", str(c.get("turns", 1)), *["--sticky"] * c.get("sticky", False)]
     if c.get("inject_images"): cmd += ["--inject-rate", str(c["inject"]), "--inject-images", str(c["inject_images"]), "--inject-new", "64"]
     elif c["inject"]: cmd += ["--inject-rate", str(c["inject"]), "--inject-prefix", str(m.get("inject_prefix", 100 * K))]
     if c.get("logprobs"): cmd += ["--logprobs", str(c["logprobs"])]

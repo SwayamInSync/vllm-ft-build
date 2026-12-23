@@ -64,7 +64,7 @@ def run(m, srv, c, prompts, seed, tag, cores, py, env, raw=""):
     if raw: __import__("gzip").open(raw, "wt").write(json.dumps({k: r[k] for k in ("input_lens", "output_lens", "ttfts", "itls", "start_times") if k in r}))
     for f in tmp.iterdir(): f.unlink()
     tmp.rmdir()
-    return dict(tag=tag, tool="vllm bench serve", **{k: c.get(k) for k in ("prefix", "new", "out", "c", "batch", "range", "images", "image_size", "logprobs", "ratio")}, inject_rate=0, prompts=prompts, seed=seed, arrive=0,
+    return dict(tag=tag, tool="vllm bench serve", **{k: c.get(k) for k in ("prefix", "new", "out", "c", "batch", "range", "images", "image_size", "logprobs", "ratio")}, inject_rate=0, prompts=prompts, seed=seed, arrive=0, text=True,
                 failed=prompts - r["completed"], error=err[0][:300] if err else "", duration_s=round(r["duration"], 3), req_s=round(r["request_throughput"], 3), out_tok_s=round(r["output_throughput"], 1), total_tok_s=round(r["total_token_throughput"], 1),
                 ttft_ms=g("ttft"), tpot_ms=g("tpot"), itl_ms=g("itl"), e2e_ms=g("e2el"), prompt_tokens=[min(r["input_lens"]), max(r["input_lens"])], hit_rate=None, conns=seen.get("conns"),
                 server=dict(cores=round(sum(x for x, _ in use), 2), procs=len(u1), threads=sum(v[2] for v in u1.values()), rss_mib=round(sum(v[3] for v in u1.values())), by_proc=[x for x in use if x[0] > .02][:12]),

@@ -125,7 +125,7 @@ def check_results(lines):
         for c in P:
             f = C.get("FT" + c[1:], {})
             if set(C[c]) != set(f): bad.append(f"{w}: {c} ran {len(C[c])} times and FT{c[1:]} {len(f)}")
-        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive", "tool", "ratio"):
+        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive", "tool", "ratio", "text"):
             v = {json.dumps(x.get(field)) for R in C.values() for x in R.values()}
             if len(v) > 1: bad.append(f"{w}: setups got a different {field}: {sorted(v)}")
         for rep in {r for R in C.values() for r in R}:
