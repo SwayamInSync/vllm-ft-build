@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 4 Aug 2026 13:16:00 +0530
+Subject: [PATCH 18/52] Profiling: compare equivalent scheduler admission
+ endpoints
+
+Trace owner-thread scheduler admission in both stock and FT, and correlate FT
+queue puts by request ID so queue wait is measured consistently.
+---
+ vllm/v1/engine/async_inproc_client.py | 4 +++-
+ vllm/v1/engine/core.py                | 8 +++++++-
+ 2 files changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
+index 67a682bf6..3538ec972 100644
+--- a/vllm/v1/engine/async_inproc_client.py
++++ b/vllm/v1/engine/async_inproc_client.py
+@@ -304,7 +304,7 @@ class _InprocEnginePool:
+                         preprocess_span.finish_timing()
+                         preprocess_span.add_arg("request_id", req.request_id)
+                 with trace_span(
+-                    "FT add request to Core (reference)", "ft_handoff"
++                    "Core admit request to scheduler", "core_schedule"
+                 ) as span:
+                     eng.core.add_request(req, wave)
+                     if span:
+@@ -405,6 +405,7 @@ class _InprocEnginePool:
+                         eng.input_q.put((_ADD, request))
+                         if enqueue_span:
+                             enqueue_span.finish_timing()
++                            enqueue_span.add_arg("request_id", request_id)
+                             enqueue_span.add_arg("engine_index", eng.index)
+                     if route_span:
+                         route_span.finish_timing()
+@@ -431,6 +432,7 @@ class _InprocEnginePool:
+             eng.input_q.put((_ADD, request))
+             if enqueue_span:
+                 enqueue_span.finish_timing()
++                enqueue_span.add_arg("request_id", request_id)
+                 enqueue_span.add_arg("engine_index", eng.index)
+ 
+     def pick_engine(self) -> int:
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index f7403bd82..7cd97473d 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1322,7 +1322,13 @@ class EngineCoreProc(EngineCore):
+             req, request_wave = request
+             if self._reject_add_in_shutdown(req):
+                 return
+-            self.add_request(req, request_wave)
++            with trace_span(
++                "Core admit request to scheduler", "core_schedule"
++            ) as span:
++                self.add_request(req, request_wave)
++                if span:
++                    span.finish_timing()
++                    span.add_arg("request_id", req.request_id)
+         elif request_type == EngineCoreRequestType.ABORT:
+             self.abort_requests(request)
+         elif request_type == EngineCoreRequestType.UTILITY:

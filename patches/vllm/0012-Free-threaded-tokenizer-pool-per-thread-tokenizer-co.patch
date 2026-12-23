@@ -1,7 +1,7 @@
-From 15bd1b43537d6a79f38f1bd535dd7c7b094689ad Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 19:56:11 +0530
-Subject: [PATCH 12/12] Free-threaded tokenizer pool: per-thread tokenizer
+Subject: [PATCH 12/52] Free-threaded tokenizer pool: per-thread tokenizer
  copies (gated, default-off)
 
 maybe_make_thread_pool routes every public tokenizer call through a shared
@@ -67,6 +67,3 @@ index b4248e229..225cd22d8 100644
          try:
              tok = tokenizer_pool.get_nowait()
              yield tok
--- 
-2.43.0
-

@@ -1,8 +1,8 @@
-From 92c293652f31896092106be6180b6444b5511f71 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Sun, 7 Jun 2026 18:48:36 -0700
-Subject: [PATCH] Make mistral_common optional by deferring MistralToolCall
- import
+Subject: [PATCH 05/52] Make mistral_common optional by deferring
+ MistralToolCall import
 
 Defer import of MistralToolCall so that we don't import mistral_common
 unless we actually need it.  This makes mistral_common an optional
@@ -35,6 +35,3 @@ index 7f6638dcb..53b3f06bb 100644
              tool_call_id = MistralToolCall.generate_random_id()
          else:
              tool_call_id = make_tool_call_id(
--- 
-2.47.3
-

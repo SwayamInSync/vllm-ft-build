@@ -1,7 +1,7 @@
-From 926fbb442c60e0b00e17029774df17c93d81ac79 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 04:19:42 +0530
-Subject: [PATCH] Free-threaded CPU-side serving optimizations (gated,
+Subject: [PATCH 07/52] Free-threaded CPU-side serving optimizations (gated,
  default-off)
 
 Three optional free-threading optimizations for the online serving path,
@@ -234,6 +234,3 @@ index d51bf2284..4234303be 100644
  
          # Keep a reference to the device tensors to avoid them being
          # deallocated until we finish copying it to the host.
--- 
-2.43.0
-

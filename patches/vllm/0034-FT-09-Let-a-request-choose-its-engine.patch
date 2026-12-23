@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:58 +0530
+Subject: [PATCH 34/52] FT-09: Let a request choose its engine
+
+---
+ vllm/v1/engine/async_inproc_client.py | 21 ++++++++++++++++-----
+ vllm/v1/engine/async_llm.py           |  1 +
+ vllm/v1/engine/ft_sharded_frontend.py |  2 +-
+ vllm/v1/engine/input_processor.py     |  3 +++
+ 4 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
+index 5012b46bf..78b21467f 100644
+--- a/vllm/v1/engine/async_inproc_client.py
++++ b/vllm/v1/engine/async_inproc_client.py
+@@ -57,6 +57,7 @@ from vllm.logger import init_logger
+ from vllm.profiler.ipc_trace import trace_span
+ from vllm.v1.engine import EngineCoreOutputs
+ from vllm.v1.engine.core import EngineCore
++from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+ 
+ logger = init_logger(__name__)
+ 
+@@ -321,6 +322,16 @@ class _InprocEnginePool:
+             elif kind is None:
+                 return
+ 
++    def _select_engine_locked(self, request) -> _Engine:
++        # The request's own choice wins, as in DPLBAsyncMPClient.
++        if (index := request.data_parallel_rank) is None:
++            index = get_late_interaction_engine_index(
++                request.pooling_params, len(self._engines)
++            )
++        if index is not None:
++            return self._engines[index]
++        return min(self._engines, key=lambda item: item.inflight)
++
+     def _dispatch_outputs(
+         self,
+         eng: _Engine,
+@@ -419,7 +430,7 @@ class _InprocEnginePool:
+                 eng = (
+                     self._engines[engine_index]
+                     if engine_index is not None
+-                    else min(self._engines, key=lambda item: item.inflight)
++                    else self._select_engine_locked(request)
+                 )
+                 eng.inflight += 1
+                 self._req_engine[request_id] = eng.index
+@@ -439,9 +450,9 @@ class _InprocEnginePool:
+                 enqueue_span.add_arg("request_id", request_id)
+                 enqueue_span.add_arg("engine_index", eng.index)
+ 
+-    def pick_engine(self) -> int:
++    def pick_engine(self, request) -> int:
+         with self._route_lock:
+-            return min(self._engines, key=lambda eng: eng.inflight).index
++            return self._select_engine_locked(request).index
+ 
+     def request_engine(self, owner: int, request_id: str) -> int | None:
+         with self._route_lock:
+@@ -686,8 +697,8 @@ class AsyncInprocClient:
+                 span.add_arg("request_id", request.request_id)
+                 span.add_arg("frontend_index", self.client_index)
+ 
+-    def pick_engine(self) -> int:
+-        return self._pool.pick_engine()
++    def pick_engine(self, request) -> int:
++        return self._pool.pick_engine(request)
+ 
+     def get_request_engine(self, request_id: str) -> int | None:
+         return self._pool.request_engine(self.client_index, request_id)
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index 34ff75c41..397754e32 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -253,6 +253,7 @@ class AsyncLLM(EngineClient):
+                 client_count=client_count,
+                 client_index=client_index,
+             )
++            self.input_processor.num_inproc_engines = self.engine_core.num_engines
+         else:
+             self.engine_core = EngineCoreClient.make_async_mp_client(
+                 vllm_config=vllm_config,
+diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
+index ebf230ad7..02636ee70 100644
+--- a/vllm/v1/engine/ft_sharded_frontend.py
++++ b/vllm/v1/engine/ft_sharded_frontend.py
+@@ -83,7 +83,7 @@ class ShardedOutputProcessor:
+         """
+         idx = self._client.get_request_engine(request.request_id)
+         if idx is None:
+-            idx = self._client.pick_engine()
++            idx = self._client.pick_engine(request)
+         with self._shard_locks[idx]:
+             self.shards[idx].add_request(
+                 request, prompt, parent_req, index, queue
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+index c579c92ba..bf7a514b8 100644
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -42,6 +42,8 @@ class InputProcessor:
+         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+     ) -> None:
+         self.vllm_config = vllm_config
++        # Engines in this process, which data_parallel_size does not count.
++        self.num_inproc_engines: int | None = None
+         self.model_config = model_config = vllm_config.model_config
+         self.cache_config = vllm_config.cache_config
+         self.lora_config = vllm_config.lora_config
+@@ -252,6 +254,7 @@ class InputProcessor:
+         dp_size = parallel_config.data_parallel_size
+         dp_local_size = parallel_config.data_parallel_size_local
+         num_ranks = dp_local_size if parallel_config.local_engines_only else dp_size
++        num_ranks = self.num_inproc_engines or num_ranks
+         if data_parallel_rank is not None and not (0 <= data_parallel_rank < num_ranks):
+             raise ValueError(
+                 f"data_parallel_rank {data_parallel_rank} "

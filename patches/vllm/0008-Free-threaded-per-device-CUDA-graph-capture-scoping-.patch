@@ -1,8 +1,8 @@
-From bbc859197c83f4d828985cbea7407cc725df5de8 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 13:42:02 +0530
-Subject: [PATCH] Free-threaded per-device CUDA-graph capture scoping (gated,
- default-off)
+Subject: [PATCH 08/52] Free-threaded per-device CUDA-graph capture scoping
+ (gated, default-off)
 
 Running multiple in-process EngineCores under free-threading with CUDA
 graphs (cudagraph_mode=FULL_DECODE_ONLY) crashed at serve time with
@@ -138,6 +138,3 @@ index 4234303be..d90afe6c5 100644
          )
          for instance in all_wrappers:
              if id(instance) in original_pools:
--- 
-2.43.0
-

@@ -1,7 +1,7 @@
-From 91d0d8aa2782c7d00dc5250ddaafa2cd187aa6d2 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 19:56:03 +0530
-Subject: [PATCH 11/12] Free-threaded completion streaming: offload the whole
+Subject: [PATCH 11/52] Free-threaded completion streaming: offload the whole
  per-chunk render (gated)
 
 Extend VLLM_FT_SERIALIZE_SHARDS so that, when set, the streaming completion path
@@ -279,6 +279,3 @@ index 4a11167bd..d3819bf52 100644
 +    if args or kwargs:
 +        fn = functools.partial(fn, *args, **kwargs)
 +    return await loop.run_in_executor(_get_pool(), fn)
--- 
-2.43.0
-

@@ -1,7 +1,8 @@
-From 6627c38fe5799eedf6506a5edd7458c4627dfcc2 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 18:20:53 +0530
-Subject: [PATCH] Free-threaded frontend-only torch profiling toggle (gated)
+Subject: [PATCH 10/52] Free-threaded frontend-only torch profiling toggle
+ (gated)
 
 In-process free-threaded serving runs the AsyncLLM frontend profiler and the
 per-engine worker profilers in a single process. torch/Kineto keeps a
@@ -53,6 +54,3 @@ index df58ff0c1..ecae71c61 100644
          if self.profiler is not None:
              coros.append(asyncio.to_thread(self.profiler.stop))
          await asyncio.gather(*coros)
--- 
-2.43.0
-

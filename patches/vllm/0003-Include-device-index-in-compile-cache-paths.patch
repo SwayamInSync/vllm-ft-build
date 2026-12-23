@@ -1,7 +1,7 @@
-From f7f067d5ad8f35bf88432d50b3e6f091ab5942c9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Mon, 6 Apr 2026 22:22:26 +0000
-Subject: [PATCH 3/3] Include device index in compile cache paths
+Subject: [PATCH 03/52] Include device index in compile cache paths
 
 The inductor and AOT compile cache paths use rank and data-parallel
 index but not the CUDA device index.  When multiple engines run on
@@ -65,6 +65,3 @@ index ad710a6fe..f1dbde566 100644
              aot_compilation_path = os.path.join(cache_dir, "model")
              if not envs.VLLM_DISABLE_COMPILE_CACHE:
                  loaded_fn = _try_load_aot_compiled_fn(self, aot_compilation_path)
--- 
-2.47.3
-

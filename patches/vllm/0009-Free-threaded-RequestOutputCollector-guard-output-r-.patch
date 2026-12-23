@@ -1,8 +1,8 @@
-From e772c76c4ae7f223f9c4ece365fb6f5fbe3a759d Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 16:54:38 +0530
-Subject: [PATCH] Free-threaded RequestOutputCollector: guard output r/m/w with
- a lock (gated)
+Subject: [PATCH 09/52] Free-threaded RequestOutputCollector: guard output
+ r/m/w with a lock (gated)
 
 Under the sharded frontend (VLLM_FT_FRONTEND_SHARDS>1) RequestOutputCollector.put()
 runs on a frontend worker thread while get()/get_nowait() run on the event-loop
@@ -149,6 +149,3 @@ index cf4eb7721..0d2388e0d 100644
          if isinstance(output, Exception):
              raise output
          return output
--- 
-2.43.0
-

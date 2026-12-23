@@ -1,0 +1,451 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 4 Aug 2026 12:13:54 +0530
+Subject: [PATCH 17/52] Profiling: trace FT in-process admission handoffs
+
+Add request-correlated reference-handoff spans and a single process-wide CPU+CUDA Kineto mode for two in-process engines.
+---
+ vllm/v1/engine/async_inproc_client.py | 221 +++++++++++++++++---------
+ vllm/v1/engine/async_llm.py           |  50 +++++-
+ vllm/v1/engine/core.py                |  14 +-
+ vllm/v1/engine/core_client.py         |   5 +
+ 4 files changed, 201 insertions(+), 89 deletions(-)
+
+diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
+index 11b9a3ff1..67a682bf6 100644
+--- a/vllm/v1/engine/async_inproc_client.py
++++ b/vllm/v1/engine/async_inproc_client.py
+@@ -54,6 +54,7 @@ from typing import Any
+ import torch
+ 
+ from vllm.logger import init_logger
++from vllm.profiler.ipc_trace import trace_span
+ from vllm.v1.engine import EngineCoreOutputs
+ from vllm.v1.engine.core import EngineCore
+ 
+@@ -286,16 +287,30 @@ class _InprocEnginePool:
+         first = True
+         while True:
+             try:
+-                if first and block:
+-                    kind, payload = eng.input_q.get(timeout=0.05)
+-                else:
+-                    kind, payload = eng.input_q.get_nowait()
++                with trace_span("FT await input reference", "ipc_wait"):
++                    if first and block:
++                        kind, payload = eng.input_q.get(timeout=0.05)
++                    else:
++                        kind, payload = eng.input_q.get_nowait()
+             except queue.Empty:
+                 return
+             first = False
+             if kind == _ADD:
+-                req, wave = eng.core.preprocess_add_request(payload)
+-                eng.core.add_request(req, wave)
++                with trace_span(
++                    "Core preprocess request", "core_schedule"
++                ) as preprocess_span:
++                    req, wave = eng.core.preprocess_add_request(payload)
++                    if preprocess_span:
++                        preprocess_span.finish_timing()
++                        preprocess_span.add_arg("request_id", req.request_id)
++                with trace_span(
++                    "FT add request to Core (reference)", "ft_handoff"
++                ) as span:
++                    eng.core.add_request(req, wave)
++                    if span:
++                        span.finish_timing()
++                        span.add_arg("request_id", req.request_id)
++                        span.add_arg("engine_index", eng.index)
+             elif kind == _ABORT:
+                 if payload:
+                     eng.core.abort_requests(payload)
+@@ -308,37 +323,47 @@ class _InprocEnginePool:
+         owner: int,
+         outputs: EngineCoreOutputs,
+     ) -> None:
+-        with self._client_lock:
+-            client = self._clients.get(owner)
+-        if client is None:
+-            raise RuntimeError(
+-                f"engine {eng.index} produced output for unknown frontend {owner}"
+-            )
+-
+-        output_ids = {output.request_id for output in outputs.outputs}
+-        finished_ids = {
+-            output.request_id for output in outputs.outputs if output.finished
+-        }
+-        if outputs.finished_requests:
+-            finished_ids.update(outputs.finished_requests)
++        with trace_span(
++            "FT route output references", "ft_handoff"
++        ) as span:
++            with self._client_lock:
++                client = self._clients.get(owner)
++            if client is None:
++                raise RuntimeError(
++                    f"engine {eng.index} produced output for unknown frontend {owner}"
++                )
+ 
+-        with self._route_lock:
+-            for request_id in output_ids | finished_ids:
+-                route_owner = self._req_owner.get(request_id)
+-                route_engine = self._req_engine.get(request_id)
+-                if route_owner != owner or route_engine != eng.index:
+-                    raise RuntimeError(
+-                        f"request {request_id!r} output route mismatch: "
+-                        f"expected frontend={route_owner}, engine={route_engine}; "
+-                        f"got frontend={owner}, engine={eng.index}"
+-                    )
+-            for request_id in finished_ids:
+-                self._req_owner.pop(request_id)
+-                self._req_engine.pop(request_id)
+-                eng.inflight -= 1
+-
+-        outputs.engine_index = eng.index
+-        client._deliver(eng.index, outputs)
++            output_ids = {output.request_id for output in outputs.outputs}
++            finished_ids = {
++                output.request_id for output in outputs.outputs if output.finished
++            }
++            if outputs.finished_requests:
++                finished_ids.update(outputs.finished_requests)
++
++            with self._route_lock:
++                for request_id in output_ids | finished_ids:
++                    route_owner = self._req_owner.get(request_id)
++                    route_engine = self._req_engine.get(request_id)
++                    if route_owner != owner or route_engine != eng.index:
++                        raise RuntimeError(
++                            f"request {request_id!r} output route mismatch: "
++                            f"expected frontend={route_owner}, "
++                            f"engine={route_engine}; got frontend={owner}, "
++                            f"engine={eng.index}"
++                        )
++                for request_id in finished_ids:
++                    self._req_owner.pop(request_id)
++                    self._req_engine.pop(request_id)
++                    eng.inflight -= 1
++
++            outputs.engine_index = eng.index
++            client._deliver(eng.index, outputs)
++            if span:
++                span.finish_timing()
++                span.add_arg("engine_index", eng.index)
++                span.add_arg("frontend_index", owner)
++                span.add_arg("output_count", len(outputs.outputs))
++                span.add_arg("finished_count", len(finished_ids))
+ 
+     def _deliver_error(self, exc: BaseException) -> None:
+         with self._client_lock:
+@@ -356,36 +381,57 @@ class _InprocEnginePool:
+         for eng in self._engines:
+             if eng.exc is not None:
+                 raise eng.exc
+-        with self._route_lock:
+-            request_id = request.request_id
+-            existing_engine = self._req_engine.get(request_id)
+-            if existing_engine is not None:
+-                existing_owner = self._req_owner[request_id]
+-                if existing_owner != owner:
+-                    raise ValueError(
+-                        f"request {request_id!r} belongs to frontend "
+-                        f"{existing_owner}, not {owner}"
+-                    )
+-                if engine_index is not None and engine_index != existing_engine:
+-                    raise ValueError(
+-                        f"request {request_id!r} continuation changed engine "
+-                        f"from {existing_engine} to {engine_index}"
+-                    )
+-                eng = self._engines[existing_engine]
++        with trace_span("FT route request reference", "ft_handoff") as route_span:
++            with self._route_lock:
++                request_id = request.request_id
++                existing_engine = self._req_engine.get(request_id)
++                if existing_engine is not None:
++                    existing_owner = self._req_owner[request_id]
++                    if existing_owner != owner:
++                        raise ValueError(
++                            f"request {request_id!r} belongs to frontend "
++                            f"{existing_owner}, not {owner}"
++                        )
++                    if engine_index is not None and engine_index != existing_engine:
++                        raise ValueError(
++                            f"request {request_id!r} continuation changed engine "
++                            f"from {existing_engine} to {engine_index}"
++                        )
++                    eng = self._engines[existing_engine]
++                    request.client_index = owner
++                    with trace_span(
++                        "FT enqueue request reference", "ft_handoff"
++                    ) as enqueue_span:
++                        eng.input_q.put((_ADD, request))
++                        if enqueue_span:
++                            enqueue_span.finish_timing()
++                            enqueue_span.add_arg("engine_index", eng.index)
++                    if route_span:
++                        route_span.finish_timing()
++                        route_span.add_arg("engine_index", eng.index)
++                        route_span.add_arg("continuation", True)
++                    return
++                eng = (
++                    self._engines[engine_index]
++                    if engine_index is not None
++                    else min(self._engines, key=lambda item: item.inflight)
++                )
++                eng.inflight += 1
++                self._req_engine[request_id] = eng.index
++                self._req_owner[request_id] = owner
++                self._owner_submitted[owner] += 1
+                 request.client_index = owner
+-                eng.input_q.put((_ADD, request))
+-                return
+-            eng = (
+-                self._engines[engine_index]
+-                if engine_index is not None
+-                else min(self._engines, key=lambda item: item.inflight)
+-            )
+-            eng.inflight += 1
+-            self._req_engine[request_id] = eng.index
+-            self._req_owner[request_id] = owner
+-            self._owner_submitted[owner] += 1
+-            request.client_index = owner
+-        eng.input_q.put((_ADD, request))
++            if route_span:
++                route_span.finish_timing()
++                route_span.add_arg("engine_index", eng.index)
++                route_span.add_arg("continuation", False)
++        with trace_span(
++            "FT enqueue request reference", "ft_handoff"
++        ) as enqueue_span:
++            eng.input_q.put((_ADD, request))
++            if enqueue_span:
++                enqueue_span.finish_timing()
++                enqueue_span.add_arg("engine_index", eng.index)
+ 
+     def pick_engine(self) -> int:
+         with self._route_lock:
+@@ -598,25 +644,41 @@ class AsyncInprocClient:
+     def _deliver(self, engine_index: int, item) -> None:
+         if self._closed:
+             return
+-        if self._sharded_frontend:
+-            self._engine_output_qs[engine_index].put(item)
+-            return
+-        loop = self._loop
+-        q = self._output_q
+-        if loop is None or q is None:
+-            return
+-        try:
+-            loop.call_soon_threadsafe(q.put_nowait, item)
+-        except RuntimeError:
+-            if not self._closed:
+-                raise
++        with trace_span(
++            "FT enqueue output references", "ft_handoff"
++        ) as span:
++            if self._sharded_frontend:
++                self._engine_output_qs[engine_index].put(item)
++                delivery = "shard_queue"
++            else:
++                loop = self._loop
++                q = self._output_q
++                if loop is None or q is None:
++                    return
++                try:
++                    loop.call_soon_threadsafe(q.put_nowait, item)
++                except RuntimeError:
++                    if not self._closed:
++                        raise
++                delivery = "event_loop"
++            if span:
++                span.finish_timing()
++                span.add_arg("engine_index", engine_index)
++                span.add_arg("delivery", delivery)
+ 
+     async def get_supported_tasks_async(self) -> tuple:
+         return self._pool.get_supported_tasks()
+ 
+     async def add_request_async(self, request, engine_index: int | None = None) -> None:
+         self._ensure_started()
+-        self._pool.submit(request, self.client_index, engine_index)
++        with trace_span(
++            "FT API submit request (reference)", "ft_handoff"
++        ) as span:
++            self._pool.submit(request, self.client_index, engine_index)
++            if span:
++                span.finish_timing()
++                span.add_arg("request_id", request.request_id)
++                span.add_arg("frontend_index", self.client_index)
+ 
+     def pick_engine(self) -> int:
+         return self._pool.pick_engine()
+@@ -627,7 +689,8 @@ class AsyncInprocClient:
+     async def get_output_async(self) -> EngineCoreOutputs:
+         self._ensure_started()
+         assert self._output_q is not None
+-        item = await self._output_q.get()
++        with trace_span("Frontend await output reference", "ipc_wait"):
++            item = await self._output_q.get()
+         if isinstance(item, BaseException):
+             raise item
+         return item
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+index fdcbe484c..36f2d3f72 100644
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -214,20 +214,40 @@ class AsyncLLM(EngineClient):
+         except RuntimeError:
+             pass
+ 
++        process_wide_ft_profile = (
++            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
++        )
++        if process_wide_ft_profile and os.environ.get("VLLM_FT_INPROC", "0") != "1":
++            raise ValueError(
++                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires VLLM_FT_INPROC=1"
++            )
++        if process_wide_ft_profile and (
++            vllm_config.profiler_config.profiler != "torch"
++            or vllm_config.profiler_config.ignore_frontend
++        ):
++            raise ValueError(
++                "VLLM_FT_PROFILE_PROCESS_WIDE=1 requires a Torch profiler "
++                "with ignore_frontend=false"
++            )
++
+         if (
+             vllm_config.profiler_config.profiler == "torch"
+             and not vllm_config.profiler_config.ignore_frontend
+         ):
+             profiler_dir = vllm_config.profiler_config.torch_profiler_dir
++            activities = [torch.profiler.ProfilerActivity.CPU]
++            if process_wide_ft_profile:
++                activities.append(torch.profiler.ProfilerActivity.CUDA)
+             logger.info(
+-                "Torch profiler enabled. AsyncLLM CPU traces will be collected under %s",  # noqa: E501
++                "Torch profiler enabled. AsyncLLM %s traces will be collected under %s",  # noqa: E501
++                "process-wide CPU+CUDA"
++                if process_wide_ft_profile
++                else "CPU",
+                 profiler_dir,
+             )
+             worker_name = f"{socket.gethostname()}_{os.getpid()}.async_llm"
+             self.profiler = torch.profiler.profile(
+-                activities=[
+-                    torch.profiler.ProfilerActivity.CPU,
+-                ],
++                activities=activities,
+                 with_stack=vllm_config.profiler_config.torch_profiler_with_stack,
+                 on_trace_ready=torch.profiler.tensorboard_trace_handler(
+                     profiler_dir,
+@@ -986,21 +1006,35 @@ class AsyncLLM(EngineClient):
+         # collects only the AsyncLLM (frontend) CPU trace, which under
+         # free-threading captures every thread in the process (event loop +
+         # frontend shard threads + engine step threads' CPU-side ops).
++        # VLLM_FT_PROFILE_PROCESS_WIDE=1 uses that single AsyncLLM-owned
++        # session for both CPU and CUDA activity across all in-process engines.
+         _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
++        _process_wide = (
++            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
++        )
+         coros = []
+-        if not _frontend_only:
++        if not (_frontend_only or _process_wide):
+             coros.append(self.engine_core.profile_async(True, profile_prefix))
+         if self.profiler is not None:
+-            coros.append(asyncio.to_thread(self.profiler.start))
++            if _process_wide:
++                self.profiler.start()
++            else:
++                coros.append(asyncio.to_thread(self.profiler.start))
+         await asyncio.gather(*coros)
+ 
+     async def stop_profile(self) -> None:
+         _frontend_only = os.environ.get("VLLM_FT_PROFILE_FRONTEND_ONLY", "0") == "1"
++        _process_wide = (
++            os.environ.get("VLLM_FT_PROFILE_PROCESS_WIDE", "0") == "1"
++        )
+         coros = []
+-        if not _frontend_only:
++        if not (_frontend_only or _process_wide):
+             coros.append(self.engine_core.profile_async(False))
+         if self.profiler is not None:
+-            coros.append(asyncio.to_thread(self.profiler.stop))
++            if _process_wide:
++                self.profiler.stop()
++            else:
++                coros.append(asyncio.to_thread(self.profiler.stop))
+         await asyncio.gather(*coros)
+ 
+     async def reset_mm_cache(self) -> None:
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+index 890791724..f7403bd82 100644
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1510,16 +1510,24 @@ class EngineCoreProc(EngineCore):
+                     if request_type == EngineCoreRequestType.ADD:
+                         with trace_span(
+                             "Core decode request (msgpack)", "api_core_ipc"
+-                        ):
++                        ) as span:
+                             req: EngineCoreRequest = add_request_decoder.decode(
+                                 data_frames
+                             )
+-                        with trace_span("Core preprocess request", "core_schedule"):
++                            if span:
++                                span.finish_timing()
++                                span.add_arg("request_id", req.request_id)
++                        with trace_span(
++                            "Core preprocess request", "core_schedule"
++                        ) as span:
+                             try:
+                                 request = self.preprocess_add_request(req)
+                             except Exception:
+                                 self._handle_request_preproc_error(req)
+                                 continue
++                            if span:
++                                span.finish_timing()
++                                span.add_arg("request_id", req.request_id)
+                     else:
+                         with trace_span(
+                             "Core decode request (msgpack)", "api_core_ipc"
+@@ -1541,6 +1549,8 @@ class EngineCoreProc(EngineCore):
+                         if span:
+                             span.finish_timing()
+                             span.add_arg("request_type", request_type.name)
++                            if request_type == EngineCoreRequestType.ADD:
++                                span.add_arg("request_id", request[0].request_id)
+ 
+     def process_output_sockets(
+         self, output_paths: list[str], coord_output_path: str | None, engine_index: int
+diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
+index 167ec2739..26c14400f 100644
+--- a/vllm/v1/engine/core_client.py
++++ b/vllm/v1/engine/core_client.py
+@@ -1074,6 +1074,7 @@ class AsyncMPClient(MPClient):
+         self.free_pending_messages()
+ 
+         msg = (engine,) + message
++        request_id = getattr(objects, "request_id", None)
+         with trace_span("API enqueue request (ZMQ)", "api_core_ipc") as span:
+             if not objects or len(msg) <= 3:
+                 # No auxiliary buffers => no tensor backing buffers in request.
+@@ -1082,6 +1083,8 @@ class AsyncMPClient(MPClient):
+                     span.finish_timing()
+                     span.add_arg("frame_count", len(msg))
+                     span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
++                    if request_id:
++                        span.add_arg("request_id", request_id)
+                 return result
+ 
+             future: asyncio.Future[zmq.MessageTracker]
+@@ -1090,6 +1093,8 @@ class AsyncMPClient(MPClient):
+                 span.finish_timing()
+                 span.add_arg("frame_count", len(msg))
+                 span.add_arg("payload_bytes", sum(len(frame) for frame in msg))
++                if request_id:
++                    span.add_arg("request_id", request_id)
+ 
+         def add_pending(f: asyncio.Future[zmq.MessageTracker]):
+             with contextlib.suppress(BaseException):

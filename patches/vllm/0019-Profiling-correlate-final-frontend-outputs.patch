@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 4 Aug 2026 21:20:00 +0530
+Subject: [PATCH 19/52] Profiling: correlate final frontend outputs
+
+Attach request IDs, finished request IDs, and per-request output-token
+counts to the existing frontend-output trace slice. Record the metadata
+after finish_timing so correlation does not change the measured region.
+
+This enables scheduler-admission-to-final-output latency and exact
+completion validation for both stock multiprocess and FT in-process traces.
+---
+ vllm/v1/engine/output_processor.py | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+index 91e9bef52..33eff6b94 100644
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -698,6 +698,25 @@ class OutputProcessor:
+             if span:
+                 span.finish_timing()
+                 span.add_arg("output_count", len(engine_core_outputs))
++                span.add_arg(
++                    "request_ids",
++                    [output.request_id for output in engine_core_outputs],
++                )
++                span.add_arg(
++                    "finished_request_ids",
++                    [
++                        output.request_id
++                        for output in engine_core_outputs
++                        if output.finished
++                    ],
++                )
++                span.add_arg(
++                    "output_token_counts",
++                    [
++                        len(output.new_token_ids)
++                        for output in engine_core_outputs
++                    ],
++                )
+             return result
+ 
+     # ------------------------------------------------------------------

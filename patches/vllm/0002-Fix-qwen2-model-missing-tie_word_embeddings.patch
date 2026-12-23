@@ -1,17 +1,17 @@
-From 782ade4af8c7b3b125018c54a4d5f1d132f9c4da Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amineh Dadsetan <amineh.dadsetan@gmail.com>
 Date: Sun, 22 Feb 2026 17:26:25 -0800
-Subject: [PATCH 2/3] Fix qwen2 model, missing 'tie_word_embeddings'
+Subject: [PATCH 02/52] Fix qwen2 model, missing 'tie_word_embeddings'
 
 ---
  vllm/model_executor/models/qwen2.py | 8 ++++++--
  1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/model_executor/models/qwen2.py b/vllm/model_executor/models/qwen2.py
-index 27aa6175b..6a0745466 100644
+index b83fedc70..a2206b2e0 100644
 --- a/vllm/model_executor/models/qwen2.py
 +++ b/vllm/model_executor/models/qwen2.py
-@@ -552,7 +552,11 @@ class Qwen2ForCausalLM(
+@@ -519,7 +519,11 @@ class Qwen2ForCausalLM(
          )
  
          if get_pp_group().is_last_rank:
@@ -24,7 +24,7 @@ index 27aa6175b..6a0745466 100644
                  self.lm_head = self.model.embed_tokens
              else:
                  self.lm_head = ParallelLMHead(
-@@ -595,6 +599,6 @@ class Qwen2ForCausalLM(
+@@ -562,6 +566,6 @@ class Qwen2ForCausalLM(
      def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
          loader = AutoWeightsLoader(
              self,
@@ -32,6 +32,3 @@ index 27aa6175b..6a0745466 100644
 +            skip_prefixes=(["lm_head."] if getattr(self.config, 'tie_word_embeddings', False) else None),
          )
          return loader.load_weights(weights)
--- 
-2.47.3
-
