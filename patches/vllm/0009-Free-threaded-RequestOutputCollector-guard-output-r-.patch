@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 16:54:38 +0530
-Subject: [PATCH 09/52] Free-threaded RequestOutputCollector: guard output
+Subject: [PATCH 09/53] Free-threaded RequestOutputCollector: guard output
  r/m/w with a lock (gated)
 
 Under the sharded frontend (VLLM_FT_FRONTEND_SHARDS>1) RequestOutputCollector.put()

@@ -5,7 +5,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 **In short:** 35 changes that are active, 1 that is switched off, and 2 that only serve profiling. Eight were removed on 23 December 2026. On top come patches to five dependencies.
 
 - **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), in `env/ft/vllm` after `repro/build_ft.sh`.
-- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 52 commits on top of the base. **Each commit is one patch** in [`patches/vllm/`](../patches/vllm/) with the same number, so "patch 0035" is also the 35th commit. The entries below name the patches they consist of.
+- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 53 commits on top of the base. **Each commit is one patch** in [`patches/vllm/`](../patches/vllm/) with the same number, so "patch 0035" is also the 35th commit. The entries below name the patches they consist of.
 - **On GitHub** since 23 December 2026. How to build and test it: [`repro/README.md`](../repro/README.md).
 - **New work:** one commit per patch. Then run `make_patches.sh` in `patches/`, which writes the files again from the commits.
 - `FT_BACKLOG.md`, `VLM_PLAN.md`, the H200 result folders and `patches/old/`, named below, are working notes that are not in this repository. The R and P numbers come from that backlog.
@@ -65,10 +65,11 @@ Stock has one GPU per process, so vLLM and PyTorch keep some GPU state once per 
 | FT-16 | **Each output thread has its own tokenizer copy** | All threads borrowed tokenizers from one queue, once per token | +23.6% throughput at LP20, 256 requests | on | patches 0012, 0033; `tokenizers/hf.py` |
 | FT-17 | **Shared Python objects are made "immortal" at start-up,** about 146,000 functions and descriptors | Without the GIL, threads that touch the same object slow each other down by updating its reference count. A workaround for a CPython problem, see part 2 | +4–6% in eager mode | on | patch 0029; `v1/engine/ft_immortal.py` |
 | FT-18 | **Token ranks for logprobs are counted by a small GPU kernel** instead of a `torch.compile` helper | Each call to that helper stopped every Python thread twice. A workaround for a PyTorch and CPython problem, see part 2 | LP20, 128 requests, FT ÷ stock: 1.12 → 1.26 | on | patch 0025; `sample/ops/logprobs.py` |
-| FT-19 | Each API thread listens on its own socket, so connections spread evenly | One thread could end up with almost all connections | Even split. No clear change in throughput | on | patch 0024; `ft_threaded_api_server.py` |
+| FT-19 | Each API thread listens on its own socket, so Linux spreads the connections | One thread could end up with almost all connections | The split is random, not even: of 32 connections over 4 threads the busiest gets 11 in the median case and 15 at worst (300 trials, 24 December). No clear change in throughput. FT-47 takes the tokenizing out of this | on | patch 0024; `ft_threaded_api_server.py` |
 | FT-20 | **Long prompts are hashed on helper threads,** four per GPU, from 2,048 tokens | The engine thread hashed 100K tokens itself, about 11 ms in which nothing else ran on that GPU | 100K cached + 128 → 16: 49 → 89 req/s | on | patch 0035; `async_inproc_client.py`, `core.py` |
 | FT-21 | **A separate thread runs the model,** so the next step is scheduled while the current one runs. It stays awake for 50 ms after each step | Scheduling and running took turns on one thread. While it slept, its CPU core slowed down | 128 → 128 with a one-layer model: 451 → 708 req/s. Eager +2–4%. Staying awake: first token 24.8 → 15.1 ms | on, except with speculative decoding | patch 0030; `executor/uniproc_executor.py` |
 | FT-27 | **With one API thread, a pool of up to 8 threads per GPU turns tokens into text and logprobs** | FT-06 gives each GPU one output thread, and none with a single GPU. One thread could not keep up with logprobs | H200, 20 logprobs, one GPU: 27.7 → 39.2 requests per second, in a longer repeat 28.0 → 40.7, slowest 1% of token gaps 1,019 → 396 ms. Costs CPU: 1.9 → 5.6 cores. No change without logprobs. RTX 2060, 20 logprobs: +21% at 64, +39% at 128 and +23% at 256 requests with one GPU, +9%, +42% and +70% with two. In July it was 30% slower than without it (two GPUs, 256 requests). FT-16 and FT-17 came later | on with one API thread since 23 December. Off with several, where it doubles the CPU use for no clear gain. `VLLM_FT_THREADED_OUTPUT=0` turns it off | patches 0006, 0049, 0050; `v1/engine/output_processor.py`, `ft_config.py` |
+| FT-47 | **API threads share one pool of tokenizing threads,** and every prompt is its own job | vLLM tokenizes all prompts that wait at one API server in a row and returns them together. With 100K tokens and 8 users on a server, each waits 8 × 0.33 s. Users on a crowded API thread (FT-19) waited longest | RTX 2060, 2 API threads, 32 users, 100K token text cut to 7,900: slowest 1% of first tokens 2.57 and 2.26 s → 2.00 and 1.83 s with the same 2 threads, → 0.90 and 0.89 s with the default 5, and 17 → 38 req/s. Ordinary prompts: same speed. **Not measured on the H200 yet** | on | patch 0053; `renderers/ft_encode_pool.py`, `renderers/base.py`, `renderers/hf.py`, `ft_config.py` |
 
 ## F. Keeping the GIL off
 
@@ -102,6 +103,7 @@ Code: FT-29 in patch 0007 (`structured_output/__init__.py`).
 | `VLLM_FT_OUTPUT_THREADS` | 8 per GPU, fewer on small machines | FT-27 |
 | `VLLM_FT_OUTPUT_MIN_BATCH` | 16. Smaller batches stay on one thread | FT-27 |
 | `VLLM_FT_TOKENIZER_THREADLOCAL` | 1 | FT-16 |
+| `VLLM_FT_ENCODE_THREADS` | a quarter of the CPUs the server may use, at most 16, at least one per API thread. 0 gives vLLM's batching | FT-47 |
 | `VLLM_FT_IMMORTALIZE` | 1 | FT-17 |
 | `VLLM_FT_PREHASH_THREADS` | 4 per GPU. 0 turns it off | FT-20 |
 | `VLLM_FT_PREHASH_MIN_TOKENS` | 2048 | FT-20 |
@@ -189,7 +191,7 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 
 ## Tests
 
-`tests/v1/engine/test_ft_inproc.py` (patch 0039, extended by 0040, 0047 and 0050 to 0052), 75 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27 and FT-33 to FT-46. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other change has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
+`tests/v1/engine/test_ft_inproc.py` (patch 0039, extended by 0040, 0047 and 0050 to 0053), 81 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27 and FT-33 to FT-47. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other change has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
 
 ## Change history
 
@@ -207,3 +209,4 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 | 23 Dec 2026 | **FT-27 on by default with one API thread,** first for one GPU, then for any number after tests on the RTX 2060s. A bug in it was fixed first: it built each request's first output before storing the cached-token count and the routed experts, so streams would have reported no cached tokens with 16 or more requests running. The H200 numbers are from before this fix, which moves two assignments |
 | 23 Dec 2026 | **FT-34 to FT-38: six bugs fixed** (R19 to R24). 44 tests, each fix has one that fails without it. No change in speed, see [FT_BACKLOG.md](FT_BACKLOG.md) |
 | 23 Dec 2026 | **FT-39 to FT-46: nine bugs fixed** (R25 to R33), 75 tests, checked on real servers against stock. **All work committed,** one commit per patch |
+| 24 Dec 2026 | **FT-47: a shared pool of tokenizing threads,** found while looking for the slower first tokens of the second H200 run (H14). 81 tests, three of them fail when the pool is taken out or broken. Same answers as before and as stock |

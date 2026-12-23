@@ -4,12 +4,12 @@ vllm-ft is vLLM 0.22.1 changed to run on free-threaded Python: the API servers a
 
 | | Stock | vllm-ft |
 |---|---|---|
-| vLLM | 0.22.1 from PyPI, untouched | [branch `vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), 52 commits on 0.22.1 |
+| vLLM | 0.22.1 from PyPI, untouched | [branch `vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), 53 commits on 0.22.1 |
 | Python | CPython 3.14.6 with the GIL | CPython 3.14.6 free-threaded, GIL off |
 | Packages | as `pip install vllm==0.22.1` gives them, pinned in [`packages.txt`](packages.txt) | the same versions, except tokenizers 0.23.1 (stock's 0.22.2 is not thread-safe) |
 | Installed as | a package | a package |
 
-What each of the 52 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_LOG.md). The same commits are kept as files in [`patches/vllm`](../patches/vllm).
+What each of the 53 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_LOG.md). The same commits are kept as files in [`patches/vllm`](../patches/vllm).
 
 ## 1. What you need
 
@@ -41,7 +41,7 @@ With empty caches the fork took 35 to 40 minutes, on 64 CPU threads with 251 GB 
 ./repro/run_tests.sh
 ```
 
-These are the fork's own 75 tests, on the CPU. To compare the features around plain requests (metrics, traces, LoRA, sleep, pausing, streaming input), see [`profiling/checks`](../profiling/checks).
+These are the fork's own 81 tests, on the CPU. To compare the features around plain requests (metrics, traces, LoRA, sleep, pausing, streaming input), see [`profiling/checks`](../profiling/checks).
 
 ## 4. Compare with stock
 

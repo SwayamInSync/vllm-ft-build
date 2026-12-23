@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 5 Aug 2026 17:22:52 +0530
-Subject: [PATCH 20/52] Profiling: broker FT2 process-wide Kineto on main
+Subject: [PATCH 20/53] Profiling: broker FT2 process-wide Kineto on main
  thread
 
 Construct and control the single FT process-wide profiler from the process main thread so either thread-owned API frontend can safely trigger a matched CPU+CUDA capture.

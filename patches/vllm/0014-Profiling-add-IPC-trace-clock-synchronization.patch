@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 3 Aug 2026 15:06:57 +0530
-Subject: [PATCH 14/52] Profiling: add IPC trace clock synchronization
+Subject: [PATCH 14/53] Profiling: add IPC trace clock synchronization
 
 Record a realtime/monotonic clock snapshot for Kineto alignment and serialize control-byte reads with local state transitions.
 ---
