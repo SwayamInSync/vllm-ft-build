@@ -1,0 +1,25 @@
+From 99aea0668e3ff7a7adab91b7c833a498fd88991c Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:28:26 +0530
+Subject: [PATCH 14/14] Use _get_device_cache in the test_tuple jit hook test
+
+---
+ python/test/unit/language/test_tuple.py | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/python/test/unit/language/test_tuple.py b/python/test/unit/language/test_tuple.py
+index 8c548eaa3..93aad00d1 100644
+--- a/python/test/unit/language/test_tuple.py
++++ b/python/test/unit/language/test_tuple.py
+@@ -284,7 +284,7 @@ def test_passing_nested_tuple_with_constexpr_and_jit_hook(device, fresh_knobs):
+     # Clear the existing cache for this device to ensure that the hook is called;
+     # This is needed because the kernel is shared between multiple tests and may
+     # already have been compiled for this device.
+-    _nested_tuple_kernel.device_caches[device][0].clear()
++    _nested_tuple_kernel._get_device_cache(device)[0].clear()
+ 
+     warmup_run = _nested_tuple_kernel.warmup(((1, ), (tl.constexpr(2), )), grid=(1, ))
+     assert warmup_run is not None
+-- 
+2.43.0
+

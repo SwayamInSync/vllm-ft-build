@@ -1,0 +1,49 @@
+From 8ac691a7f97013b7ed42afa7873c171ee1aa9f66 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:22:32 +0530
+Subject: [PATCH 13/14] Serialize compiled extension loads and detach each
+ module from sys.modules
+
+---
+ python/triton/runtime/build.py | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/python/triton/runtime/build.py b/python/triton/runtime/build.py
+index 786f51e54..277e2330a 100644
+--- a/python/triton/runtime/build.py
++++ b/python/triton/runtime/build.py
+@@ -7,8 +7,10 @@ import logging
+ import os
+ import shutil
+ import subprocess
++import sys
+ import sysconfig
+ import tempfile
++import threading
+ import re
+ 
+ from types import ModuleType
+@@ -62,12 +64,18 @@ def platform_key() -> str:
+     return ",".join([machine(), system(), *architecture()])
+ 
+ 
++_load_module_lock = threading.Lock()
++
++
+ def _load_module_from_path(name: str, path: str) -> ModuleType:
+     spec = importlib.util.spec_from_file_location(name, path)
+     if not spec or not spec.loader:
+         raise RuntimeError(f"Failed to load newly compiled {name} from {path}")
+-    mod = importlib.util.module_from_spec(spec)
+-    spec.loader.exec_module(mod)
++    with _load_module_lock:
++        mod = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(mod)
++        if sys.modules.get(name) is mod:
++            del sys.modules[name]
+     return mod
+ 
+ 
+-- 
+2.43.0
+

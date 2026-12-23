@@ -1,0 +1,11 @@
+--- a/setup.py
++++ b/setup.py
+@@ -37,7 +37,7 @@
+                 f"-DPython_EXECUTABLE={sys.executable}",
+             ]
+ 
+-        cmake_args = [
++        cmake_args += [
+             f"-DCMAKE_BUILD_TYPE={cfg}",  # not used on MSVC, but no harm
+             f"-DCUDNN_FRONTEND_BUILD_PYTHON_BINDINGS=ON",
+             # There's no need to build cpp samples and tests with python

@@ -1,0 +1,146 @@
+From e102971d4bddb657c142ed63736ee32a44145f50 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 12:57:31 +0530
+Subject: [PATCH 11/14] Declare triton extension modules GIL-free and make lazy
+ CUDA function pointer caches atomic
+
+---
+ python/src/main.cc                   |  2 +-
+ third_party/amd/backend/driver.c     |  3 +++
+ third_party/amd/backend/driver.py    |  3 +++
+ third_party/nvidia/backend/driver.c  | 10 ++++++++--
+ third_party/nvidia/backend/driver.py |  7 ++++++-
+ third_party/proton/csrc/Proton.cpp   |  2 +-
+ 6 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/python/src/main.cc b/python/src/main.cc
+index 40b19f77e..e7f2fc2b8 100644
+--- a/python/src/main.cc
++++ b/python/src/main.cc
+@@ -47,7 +47,7 @@ void init_linear_layout(pybind11::module &&m);
+ void init_native_specialize(pybind11::module &m);
+ FOR_EACH_P(DECLARE_BACKEND, TRITON_BACKENDS_TUPLE)
+ 
+-PYBIND11_MODULE(libtriton, m) {
++PYBIND11_MODULE(libtriton, m, py::mod_gil_not_used()) {
+   m.doc() = "Python bindings to the C++ Triton API";
+   init_triton_stacktrace_hook(m);
+   init_triton_env_vars(m);
+diff --git a/third_party/amd/backend/driver.c b/third_party/amd/backend/driver.c
+index 24178b54c..2d07977d7 100644
+--- a/third_party/amd/backend/driver.c
++++ b/third_party/amd/backend/driver.c
+@@ -493,6 +493,9 @@ PyMODINIT_FUNC PyInit_hip_utils(void) {
+   if (m == NULL) {
+     return NULL;
+   }
++#ifdef Py_GIL_DISABLED
++  PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
++#endif
+   PyModule_AddFunctions(m, ModuleMethods);
+ 
+   if (PyType_Ready(&PyTDMDescriptorType) < 0)
+diff --git a/third_party/amd/backend/driver.py b/third_party/amd/backend/driver.py
+index 24a0d84e8..1070f05ca 100644
+--- a/third_party/amd/backend/driver.py
++++ b/third_party/amd/backend/driver.py
+@@ -693,6 +693,9 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
+   if(m == NULL) {{
+     return NULL;
+   }}
++#ifdef Py_GIL_DISABLED
++  PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
++#endif
+   data_ptr_str = PyUnicode_InternFromString("data_ptr");
+   if(data_ptr_str == NULL) {{
+     return NULL;
+diff --git a/third_party/nvidia/backend/driver.c b/third_party/nvidia/backend/driver.c
+index 8e06e6369..72af72f98 100644
+--- a/third_party/nvidia/backend/driver.c
++++ b/third_party/nvidia/backend/driver.c
+@@ -48,11 +48,14 @@ static bool gpuAssert(CUresult code, const char *file, int line) {
+ // Used to check if functions exist in old CUDA driver versions.
+ #define INITIALIZE_FUNCTION_POINTER_IF_NULL(funcPointer, initializerFunction)  \
+   do {                                                                         \
++    static __typeof__(funcPointer) cachedFuncPointer = NULL;                   \
++    (funcPointer) = __atomic_load_n(&cachedFuncPointer, __ATOMIC_ACQUIRE);     \
+     if ((funcPointer) == NULL) {                                               \
+       (funcPointer) = (initializerFunction)();                                 \
+       if ((funcPointer) == NULL) {                                             \
+         goto cleanup;                                                          \
+       }                                                                        \
++      __atomic_store_n(&cachedFuncPointer, (funcPointer), __ATOMIC_RELEASE);   \
+     }                                                                          \
+   } while (0)
+ 
+@@ -235,7 +238,7 @@ static PyObject *occupancyMaxActiveClusters(PyObject *self, PyObject *args) {
+   config.numAttrs = 1;
+   config.attrs = launchAttr;
+ 
+-  static cuOccupancyMaxActiveClusters_t cuOccupancyMaxActiveClusters = NULL;
++  cuOccupancyMaxActiveClusters_t cuOccupancyMaxActiveClusters = NULL;
+   INITIALIZE_FUNCTION_POINTER_IF_NULL(cuOccupancyMaxActiveClusters,
+                                       getCuOccupancyMaxActiveClustersHandle);
+ 
+@@ -416,7 +419,7 @@ static PyObject *fillTMADescriptor(PyObject *self, PyObject *args) {
+                      : CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE;
+ 
+   uint32_t elementStrides[5] = {1, 1, 1, 1, 1};
+-  static cuTensorMapEncodeTiled_t cuTensorMapEncodeTiled = NULL;
++  cuTensorMapEncodeTiled_t cuTensorMapEncodeTiled = NULL;
+   INITIALIZE_FUNCTION_POINTER_IF_NULL(cuTensorMapEncodeTiled,
+                                       getCuTensorMapEncodeTiledHandle);
+   CUresult res = cuTensorMapEncodeTiled(
+@@ -509,6 +512,9 @@ PyMODINIT_FUNC PyInit_cuda_utils(void) {
+   if (m == NULL) {
+     return NULL;
+   }
++#ifdef Py_GIL_DISABLED
++  PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
++#endif
+ 
+   PyModule_AddFunctions(m, ModuleMethods);
+   Py_INCREF(&PyCUtensorMapType);
+diff --git a/third_party/nvidia/backend/driver.py b/third_party/nvidia/backend/driver.py
+index 5a2ddb378..f07ee0039 100644
+--- a/third_party/nvidia/backend/driver.py
++++ b/third_party/nvidia/backend/driver.py
+@@ -318,9 +318,11 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas
+   if (gridX*gridY*gridZ > 0) {{
+     // 4 attributes that we can currently pass maximum
+     CUlaunchAttribute launchAttr[4];
+-    static cuLaunchKernelEx_t cuLaunchKernelExHandle = NULL;
++    static cuLaunchKernelEx_t cachedLaunchKernelExHandle = NULL;
++    cuLaunchKernelEx_t cuLaunchKernelExHandle = __atomic_load_n(&cachedLaunchKernelExHandle, __ATOMIC_ACQUIRE);
+     if (cuLaunchKernelExHandle == NULL) {{
+       cuLaunchKernelExHandle = getLaunchKernelExHandle();
++      __atomic_store_n(&cachedLaunchKernelExHandle, cuLaunchKernelExHandle, __ATOMIC_RELEASE);
+     }}
+     CUlaunchConfig config;
+     config.gridDimX = gridX * num_ctas;
+@@ -593,6 +595,9 @@ PyMODINIT_FUNC PyInit___triton_launcher(void) {{
+   if(m == NULL) {{
+     return NULL;
+   }}
++#ifdef Py_GIL_DISABLED
++  PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
++#endif
+   PyModule_AddFunctions(m, ModuleMethods);
+   return m;
+ }}
+diff --git a/third_party/proton/csrc/Proton.cpp b/third_party/proton/csrc/Proton.cpp
+index 62468da69..a35a0cb41 100644
+--- a/third_party/proton/csrc/Proton.cpp
++++ b/third_party/proton/csrc/Proton.cpp
+@@ -109,7 +109,7 @@ static void initProton(pybind11::module &&m) {
+   pybind11::bind_map<std::map<std::string, MetricValueType>>(m, "MetricMap");
+ }
+ 
+-PYBIND11_MODULE(libproton, m) {
++PYBIND11_MODULE(libproton, m, pybind11::mod_gil_not_used()) {
+   m.doc() = "Python bindings to the Proton API";
+   initProton(std::move(m.def_submodule("proton")));
+ }
+-- 
+2.43.0
+

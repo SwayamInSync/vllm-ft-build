@@ -1,0 +1,11 @@
+--- a/src/py_module.rs
++++ b/src/py_module.rs
+@@ -392,7 +392,7 @@
+ }
+ 
+ /// Python module definition.
+-#[pymodule]
++#[pymodule(gil_used = false)]
+ fn openai_harmony(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+     // Register the PyHarmonyEncoding class.
+     m.add_class::<PyHarmonyEncoding>()?;

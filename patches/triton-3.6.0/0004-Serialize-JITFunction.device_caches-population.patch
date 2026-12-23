@@ -1,0 +1,144 @@
+From 87631ed005a29c5a7280b8c7d6fa7cf8b3617b78 Mon Sep 17 00:00:00 2001
+From: Neil Schemenauer <nas@arctrix.com>
+Date: Tue, 14 Apr 2026 10:57:09 -0700
+Subject: [PATCH 04/14] Serialize JITFunction.device_caches population
+
+Avoid using `defaultdict()` for `JITFunction.device_caches`. It risks
+TOCTOU data races under free-threading.  Instead, add a
+`_get_device_cache()` helper function that uses a mutex to avoid races.
+
+Tests that read `device_caches[device]` before the first compile relied
+on the old `defaultdict` auto-vivification; update them to use the new
+`_get_device_cache()` accessor.
+
+Assisted-by: claude-opus-4.6
+---
+ python/test/unit/runtime/test_cache.py |  6 ++--
+ python/triton/runtime/jit.py           | 38 ++++++++++++++++++++++----
+ 2 files changed, 36 insertions(+), 8 deletions(-)
+
+diff --git a/python/test/unit/runtime/test_cache.py b/python/test/unit/runtime/test_cache.py
+index 9bda5c9ac..1bc3396d8 100644
+--- a/python/test/unit/runtime/test_cache.py
++++ b/python/test/unit/runtime/test_cache.py
+@@ -470,7 +470,7 @@ def test_jit_warmup_cache(device) -> None:
+         32,
+     ]
+     device = getattr(torch, device).current_device()
+-    assert len(kernel_add.device_caches[device][0]) == 0
++    assert len(kernel_add._get_device_cache(device)[0]) == 0
+     kernel_add.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
+     assert len(kernel_add.device_caches[device][0]) == 1
+     kernel_add.warmup(*args, grid=(1, ))
+@@ -487,7 +487,7 @@ def test_jit_debug(device) -> None:
+ 
+     device = getattr(torch, device).current_device()
+     tmp = torch.tensor([1], dtype=torch.int32, device=device)
+-    assert len(kernel.device_caches[device][0]) == 0
++    assert len(kernel._get_device_cache(device)[0]) == 0
+     kernel[(1, )](tmp, debug=False)
+     assert len(kernel.device_caches[device][0]) == 1
+     kernel[(1, )](tmp, debug=True)
+@@ -509,7 +509,7 @@ def test_jit_noinline(device) -> None:
+         add_fn(a, b, o, N)
+ 
+     device = getattr(torch, device).current_device()
+-    assert len(kernel_add_device.device_caches[device][0]) == 0
++    assert len(kernel_add_device._get_device_cache(device)[0]) == 0
+     kernel_add_device.warmup(torch.float32, torch.float32, torch.float32, 32, grid=(1, ))
+     assert len(kernel_add_device.device_caches[device][0]) == 1
+     bins = list(kernel_add_device.device_caches[device][0].values())
+diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
+index 0f506818f..070663369 100644
+--- a/python/triton/runtime/jit.py
++++ b/python/triton/runtime/jit.py
+@@ -7,7 +7,6 @@ import itertools
+ import threading
+ import re
+ import textwrap
+-from collections import defaultdict
+ from dataclasses import dataclass
+ from functools import cached_property
+ from typing import Callable, Generic, Iterable, Optional, TypeVar, overload, Dict, Any, Tuple
+@@ -668,6 +667,17 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         binder = create_function_from_signature(self.signature, self.params, backend)
+         return {}, {}, target, backend, binder
+ 
++    def _get_device_cache(self, device):
++        entry = self.device_caches.get(device)
++        if entry is not None:
++            return entry
++        with self._device_caches_lock:
++            entry = self.device_caches.get(device)
++            if entry is None:
++                entry = self.create_binder()
++                self.device_caches[device] = entry
++            return entry
++
+     def _pack_args(self, backend, kwargs, bound_args, specialization, options):
+         # options
+         options = backend.parse_options(kwargs)
+@@ -704,7 +714,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         for hook in self.pre_run_hooks:
+             hook(*args, **kwargs)
+ 
+-        kernel_cache, kernel_key_cache, target, backend, binder = self.device_caches[device]
++        kernel_cache, kernel_key_cache, target, backend, binder = self._get_device_cache(device)
+         # specialization is list[tuple[str, Any]], where first element of tuple is
+         # the type and the second parameter is the 'specialization' value.
+         bound_args, specialization, options = binder(*args, **kwargs)
+@@ -768,7 +778,8 @@ class JITFunction(JITCallable, KernelInterface[T]):
+             self.params.append(KernelParam(i, param, dns, dns_oa))
+ 
+         # cache of just-in-time compiled kernels
+-        self.device_caches = defaultdict(self.create_binder)
++        self.device_caches = {}
++        self._device_caches_lock = threading.Lock()
+ 
+         # JITFunction can be instantiated as kernel
+         # when called with a grid using __getitem__
+@@ -784,6 +795,23 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         # Hooks that will be called prior to executing "run"
+         self.pre_run_hooks = []
+ 
++    def __getstate__(self):
++        # JITFunction is pickled into torch.compile's (possibly cross-process)
++        # Inductor static-autotuner cache. _device_caches_lock is not picklable,
++        # and device_caches holds live per-process compiled state (binders,
++        # compiled kernels) that must not be serialized. Drop both here;
++        # __setstate__ rebuilds them. (The upstream _hash_lock is stripped
++        # separately by torch's CachingAutotuner.prepare_for_pickle.)
++        state = self.__dict__.copy()
++        state["_device_caches_lock"] = None
++        state["device_caches"] = {}
++        return state
++
++    def __setstate__(self, state):
++        self.__dict__.update(state)
++        self._device_caches_lock = threading.Lock()
++        self.device_caches = {}
++
+     def preload(self, specialization_data):
+         import json
+         import triton.language as tl
+@@ -811,7 +839,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
+             for key, value in deserialized_obj['options'].items()
+         }
+         key = deserialized_obj['key']
+-        _, _, _, backend, _ = self.device_caches[device]
++        _, _, _, backend, _ = self._get_device_cache(device)
+         options = backend.parse_options(options)
+         return self._do_compile(
+             key,
+@@ -824,7 +852,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         )
+ 
+     def _do_compile(self, key, signature, device, constexprs, options, attrs, warmup):
+-        kernel_cache, _, target, backend, _ = self.device_caches[device]
++        kernel_cache, _, target, backend, _ = self._get_device_cache(device)
+ 
+         if self._call_hook(knobs.runtime.jit_cache_hook, key, signature, device, constexprs, options, [attrs], warmup):
+             return None
+-- 
+2.43.0
+

@@ -1,0 +1,11 @@
+--- a/setup.py	2026-12-15 10:05:51.694120307 +0530
++++ b/setup.py	2026-12-15 10:05:51.727121582 +0530
+@@ -125,7 +125,7 @@
+             "-DBUILD_TESTS=OFF",
+             "-DBUILD_PERF_TESTS=OFF",
+             "-DBUILD_DOCS=OFF",
+-            "-DPYTHON3_LIMITED_API=ON",
++            "-DPYTHON3_LIMITED_API=%s" % ("OFF" if sysconfig.get_config_var("Py_GIL_DISABLED") else "ON"),
+             "-DBUILD_OPENEXR=ON",
+             # Installs the cv2 package layout, see cmake/package
+             "-DOPENCV_CMAKE_HOOKS_DIR=%s" % os.path.abspath("cmake/hooks").replace("\\", "/"),

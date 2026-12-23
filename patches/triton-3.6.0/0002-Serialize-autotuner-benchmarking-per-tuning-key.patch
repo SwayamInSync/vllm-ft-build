@@ -1,0 +1,241 @@
+From 0c1fa4da1b37df8bdf722c2911573884bab8215c Mon Sep 17 00:00:00 2001
+From: Neil Schemenauer <nas@arctrix.com>
+Date: Tue, 14 Apr 2026 10:33:37 -0700
+Subject: [PATCH 02/14] Serialize autotuner benchmarking per tuning key
+
+The Autotuner.run() method can be entered by two or more threads. The
+state held by self.nargs, self.restore_copies, self.configs_timings,
+self.bench_time, and self.best_config has data races. Serialize
+benchmarking per tuning key via a threading.Event installed under a
+cache lock, and keep per-call scratch local to the call. Matches
+upstream triton-lang/triton#8437.
+
+Assisted-by: claude-opus-4.6
+---
+ python/triton/runtime/autotuner.py | 121 ++++++++++++++++++-----------
+ 1 file changed, 77 insertions(+), 44 deletions(-)
+
+diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
+index 0c4d71049..c109e2409 100644
+--- a/python/triton/runtime/autotuner.py
++++ b/python/triton/runtime/autotuner.py
+@@ -5,6 +5,7 @@ import time
+ import inspect
+ import hashlib
+ import json
++import threading
+ from functools import cached_property
+ from typing import Dict, Tuple, List, Optional
+ 
+@@ -35,6 +36,13 @@ class Autotuner(KernelInterface):
+             self.configs = configs
+         self.keys = key
+         self.cache: Dict[Tuple, Config] = {}
++        # Per-key synchronization so only one thread benchmarks a given
++        # tuning key. `_cache_lock` only protects `_key_events` bookkeeping.
++        self._cache_lock = threading.Lock()
++        self._key_events: Dict[Tuple, threading.Event] = {}
++        # Per-thread storage for the default restore-value hook's snapshot
++        # dict, so concurrent _bench calls don't clobber each other.
++        self._tls = threading.local()
+         self.arg_names = arg_names
+         self.cache_results = (cache_results or knobs.autotuning.cache) and not knobs.runtime.interpret
+ 
+@@ -60,7 +68,7 @@ class Autotuner(KernelInterface):
+                 for name in self.reset_to_zero:
+                     kwargs[name].zero_()
+                 if not reset_only:
+-                    self.restore_copies = {name: kwargs[name].clone() for name in self.restore_value}
++                    self._tls.restore_copies = {name: kwargs[name].clone() for name in self.restore_value}
+ 
+             self.pre_hook = _pre_hook
+ 
+@@ -71,8 +79,8 @@ class Autotuner(KernelInterface):
+ 
+             def _post_hook(kwargs, exception):
+                 for name in self.restore_value:
+-                    kwargs[name].copy_(self.restore_copies[name])
+-                self.restore_copies = {}
++                    kwargs[name].copy_(self._tls.restore_copies[name])
++                self._tls.restore_copies = {}
+ 
+             self.post_hook = _post_hook
+ 
+@@ -125,7 +133,7 @@ class Autotuner(KernelInterface):
+             return driver.active.get_benchmarker()
+         return self._do_bench
+ 
+-    def _bench(self, *args, config, **meta):
++    def _bench(self, *args, config, nargs, **meta):
+         from ..compiler.errors import CompileTimeAssertionFailure
+ 
+         verbose = knobs.autotuning.print
+@@ -140,7 +148,7 @@ class Autotuner(KernelInterface):
+                              " Make sure that you don't re-define auto-tuned symbols.")
+         # augment meta-parameters with tunable ones
+         current = dict(meta, **config.all_kwargs())
+-        full_nargs = {**self.nargs, **current}
++        full_nargs = {**nargs, **current}
+ 
+         def kernel_call():
+             if config.pre_hook:
+@@ -199,45 +207,72 @@ class Autotuner(KernelInterface):
+                 self.configs_timings = timings
+             return True
+ 
+-        bench_fn()
+-        cache.put(
+-            json.dumps({
+-                "key":
+-                tuning_key,
+-                "configs_timings":
+-                [(config.__dict__, timings) for config, timings in self.configs_timings.items() if not config.pre_hook],
+-            }), file_name, binary=False)
++        timings = bench_fn()
++        if timings is not None:
++            cache.put(
++                json.dumps({
++                    "key":
++                    tuning_key,
++                    "configs_timings":
++                    [(config.__dict__, timing) for config, timing in timings.items() if not config.pre_hook],
++                }), file_name, binary=False)
+         return False
+ 
+     def run(self, *args, **kwargs):
+-        self.nargs = dict(zip(self.arg_names, args))
++        nargs = dict(zip(self.arg_names, args))
+         used_cached_result = True
++        bench_time = 0.0
+         if len(self.configs) > 1:
+-            all_args = {**self.nargs, **kwargs}
++            all_args = {**nargs, **kwargs}
+             _args = {k: v for (k, v) in all_args.items() if k in self.arg_names}
+-            key = [_args[key] for key in self.keys if key in _args]
++            key_list = [_args[k] for k in self.keys if k in _args]
+             for _, arg in _args.items():
+                 if hasattr(arg, "dtype"):
+-                    key.append(str(arg.dtype))
+-            key = tuple(key)
++                    key_list.append(str(arg.dtype))
++            key = tuple(key_list)
+             if key not in self.cache:
+-                used_cached_result = False
+-                pruned_configs = self.prune_configs(kwargs)
+-
+-                def benchmark():
+-                    bench_start = time.time()
+-                    timings = {config: self._bench(*args, config=config, **kwargs) for config in pruned_configs}
+-                    bench_end = time.time()
+-                    self.bench_time = bench_end - bench_start
+-                    self.cache[key] = builtins.min(timings, key=timings.get)
+-                    full_nargs = {**self.nargs, **kwargs, **self.cache[key].all_kwargs()}
+-                    self.pre_hook(full_nargs, reset_only=True)
+-                    self.configs_timings = timings
+-
+-                if self.cache_results:
+-                    used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
+-                else:
+-                    benchmark()
++                # Per-key synchronization: only one thread benchmarks a
++                # given tuning key. Other threads wait for the result.
++                with self._cache_lock:
++                    event = self._key_events.get(key)
++                    if event is None and key not in self.cache:
++                        event = threading.Event()
++                        self._key_events[key] = event
++                        is_leader = True
++                    else:
++                        is_leader = False
++                if is_leader:
++                    try:
++                        used_cached_result = False
++                        pruned_configs = self.prune_configs(kwargs, nargs)
++
++                        def benchmark():
++                            nonlocal bench_time
++                            bench_start = time.time()
++                            timings = {
++                                cfg: self._bench(*args, config=cfg, nargs=nargs, **kwargs)
++                                for cfg in pruned_configs
++                            }
++                            bench_end = time.time()
++                            bench_time = bench_end - bench_start
++                            self.bench_time = bench_time
++                            best = builtins.min(timings, key=timings.get)
++                            self.cache[key] = best
++                            self.configs_timings = timings
++                            full_nargs = {**nargs, **kwargs, **best.all_kwargs()}
++                            self.pre_hook(full_nargs, reset_only=True)
++                            return timings
++
++                        if self.cache_results:
++                            used_cached_result = self.check_disk_cache(key, pruned_configs, benchmark)
++                        else:
++                            benchmark()
++                    finally:
++                        with self._cache_lock:
++                            self._key_events.pop(key, None)
++                        event.set()
++                elif event is not None:
++                    event.wait()
+ 
+             config = self.cache[key]
+         else:
+@@ -245,22 +280,21 @@ class Autotuner(KernelInterface):
+         self.best_config = config
+         if knobs.autotuning.print and not used_cached_result:
+             print(f"Triton autotuning for function {self.base_fn.__name__},\nwith key as {key},\n"
+-                  f"finished after {self.bench_time:.2f}s,\nbest config selected: {self.best_config};")
++                  f"finished after {bench_time:.2f}s,\nbest config selected: {config};")
+         if config.pre_hook is not None:
+-            full_nargs = {**self.nargs, **kwargs, **config.all_kwargs()}
++            full_nargs = {**nargs, **kwargs, **config.all_kwargs()}
+             config.pre_hook(full_nargs)
+         ret = self.fn.run(
+             *args,
+             **kwargs,
+             **config.all_kwargs(),
+         )
+-        self.nargs = None
+         return ret
+ 
+-    def prune_configs(self, kwargs: Dict) -> List[Config]:
++    def prune_configs(self, kwargs: Dict, nargs: Dict) -> List[Config]:
+         pruned_configs = self.configs
+         if self.early_config_prune:
+-            pruned_configs = self.early_config_prune(self.configs, self.nargs, **kwargs)
++            pruned_configs = self.early_config_prune(self.configs, nargs, **kwargs)
+             if not pruned_configs:
+                 raise AutotunerError(
+                     "No valid autotuner configs after pruning. `early_config_prune` should return at least one config.")
+@@ -275,7 +309,7 @@ class Autotuner(KernelInterface):
+             if len(pruned_configs) > top_k:
+                 est_timing = {
+                     config: self.perf_model(
+-                        **self.nargs,
++                        **nargs,
+                         **kwargs,
+                         **config.all_kwargs(),
+                     )
+@@ -285,15 +319,14 @@ class Autotuner(KernelInterface):
+         return pruned_configs
+ 
+     def warmup(self, *args, **kwargs):
+-        self.nargs = dict(zip(self.arg_names, args))
++        nargs = dict(zip(self.arg_names, args))
+         ret = []
+-        for autotune_config in self.prune_configs(kwargs):
++        for autotune_config in self.prune_configs(kwargs, nargs):
+             ret.append(self.fn.warmup(
+                 *args,
+                 **kwargs,
+                 **autotune_config.all_kwargs(),
+             ))
+-        self.nargs = None
+         return ret
+ 
+ 
+-- 
+2.43.0
+
