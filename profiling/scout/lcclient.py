@@ -5,6 +5,8 @@ Request i has the same content on every server and for every --procs, so both si
   stalls:       --c 64 ... --inject-rate 1 --inject-prefix 100000   (long prompts arrive while the streams run)
   pictures:     --text TOKENIZER --images 1 --image-size mix          (chat requests; every picture is new to every cache)
   same picture: --images 1 --turns 6                                  (each user asks 6 questions in a row about one picture)
+  embeddings:   --embed --batch 64                                    (64 texts per request, as when documents are indexed)
+  side load:    --side-c 8 --side-batch 64 --side-new 32 --side-out 1 (batch requests that run beside the measured ones until those are done)
 Prints one JSON line. --raw keeps every request. Exit status 1 if any request failed.
 """
 import argparse, asyncio, base64, ctypes, gzip, io, json, multiprocessing as mp, os, random, resource, signal, sys, time
@@ -27,6 +29,8 @@ A("--images", type=int, default=0, help="pictures per chat request"); A("--image
 A("--image-size", default="1920x1080", help="WxH, or mix for four common sizes"); A("--turns", type=int, default=1, help="questions per user about the same pictures, one after the other")
 A("--sticky", action="store_true", help="each user keeps one connection, so stock sends all of a user's turns to one API process")
 A("--inject-images", type=int, default=0, help="the injected requests carry pictures instead of a long prompt")
+A("--embed", action="store_true", help="embedding requests of --batch texts")
+A("--side-c", type=int, default=0, help="batch requests in flight beside the measured ones"); A("--side-batch", type=int, default=64); A("--side-new", type=int, default=32); A("--side-out", type=int, default=1)
 A("--procs", type=int, default=1); A("--pgid", type=int, default=0, help="server process group, for CPU and memory"); A("--gpus", default="")
 A("--seed", type=int, default=0, help="changes the new tokens, not the shared prefix"); A("--raw", default=""); A("--timeout", type=float, default=600)
 a = ap.parse_args()
@@ -95,6 +99,15 @@ def chat(kind, i, images, new, out):
     return f'{{"model":{json.dumps(a.model)},"max_tokens":{out},"ignore_eos":true,"temperature":0,"stream":true,"stream_options":{{"include_usage":true}},"messages":[{",".join(m)}]}}'.encode()
 
 
+POOL = {}
+
+
+def numbered(n, k):
+    """A text of about n tokens for requests with many of them. Its number comes first, so no cache has seen it. The rest is one of a few prepared pieces, or the client would be the slow part."""
+    if n not in POOL: POOL[n] = [enc(ids(max(1, n - 15), "piece", n, x, seed=0)) for x in range(min(256, max(16, 8192 // n)))]
+    return f"Document {k}: {POOL[n][k * 7919 % len(POOL[n])]}"
+
+
 PRE = {n: enc(ids(n, "prefix", n, seed=0)) for n in {a.prefix, a.inject_prefix if a.inject_rate else 0} if n}
 
 
@@ -103,10 +116,12 @@ def body(kind, i, prefix, new, out, batch=1):
     if kind == "inj" and a.inject_images: return chat(kind, i, a.inject_images, new, out)
 
     def one(j):
+        if TOK and batch > 2: return '"' + PRE.get(prefix, "") + numbered(new, (a.seed + 1) * 10**9 + (kind == "side") * 5 * 10**8 + i * batch + j) + '"'
         parts = [p for p in (PRE.get(prefix), enc(ids(new, kind, i, j))) if p]
         return '"' + "".join(parts) + '"' if TOK else "[" + ",".join(parts) + "]"
     if kind == "req" and a.range < 1:
         r = random.Random(f"{a.seed}:len:{i}"); new, out = (r.randint(max(1, round(n * a.range)), n) for n in (new, out))
+    if a.embed and kind != "side": return f'{{"model":{json.dumps(a.model)},"encoding_format":"base64","input":[{",".join(one(j) for j in range(batch))}]}}'.encode()
     p = one(0) if batch == 1 else "[" + ",".join(one(j) for j in range(batch)) + "]"
     s = ',"stream":true,"stream_options":{"include_usage":true}' if batch == 1 else ""
     lp = f',"logprobs":{a.logprobs}' if a.logprobs else ""
@@ -117,12 +132,12 @@ async def send(s, data, stream=True, rank=None):
     """One request: [start, [chunk times], tokens out, tokens in, cached tokens, error]."""
     t0, ts, u, err, buf = now(), [], {}, "", b""
     try:
-        path = "chat/completions" if b'"messages":[' in data else "completions"
+        path = "chat/completions" if b'"messages":[' in data else "embeddings" if b'"encoding_format":' in data[:200] else "completions"
         async with s.post(URL + path, data=data, headers=HDR if rank is None else {**HDR, "X-data-parallel-rank": str(rank)}) as r:
             if r.status != 200:
                 err = f"HTTP {r.status}: {(await r.text())[:200]}"
             elif not stream:
-                u = json.loads(await r.read())["usage"]; ts.append(now())
+                d = await r.read(); ts.append(now()); u = json.loads(d)["usage"]
             else:
                 while chunk := await r.content.readany():
                     t = now(); buf += chunk
@@ -166,7 +181,7 @@ def arrivals(rate, dist, n, *key):
 def client(rank, nxt, begin, stop, q):
     ctypes.CDLL(None).prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG: never outlive the main process
     async def run():
-        reqs, inj, lag = [], [], []
+        reqs, inj, lag, side = [], [], [], []
         loop_c = a.c // a.procs + (rank < a.c % a.procs)
 
         def take():
@@ -178,8 +193,11 @@ def client(rank, nxt, begin, stop, q):
             await asyncio.sleep(user * gap)
             own = session(1) if a.sticky else None
             while (k := take() * a.turns) < a.prompts:
-                for i in range(k, k + a.turns): reqs.append([i, *await send(own or s, bodies(i), a.batch == 1)])
+                for i in range(k, k + a.turns): reqs.append([i, *await send(own or s, bodies(i), a.batch == 1 and not a.embed)])
             if own: await own.close()
+
+        async def beside(s, k):
+            while not stop.is_set(): side.append([k, *await send(s, body("side", k, 0, a.side_new, a.side_out, a.side_batch), False)]); k += a.side_c
 
         async def at(s, t, i, data, sink, sched):
             await asyncio.sleep(max(0, begin.value + t - now()))
@@ -200,6 +218,8 @@ def client(rank, nxt, begin, stop, q):
             if a.inject_rate and rank == 0:
                 n = int(a.timeout * a.inject_rate)
                 inject = [(t, i) for i, t in enumerate(arrivals(a.inject_rate, "constant", n, "inject"))]
+            if TOK and a.batch > 2: [numbered(n, 0) for n in range(max(1, round(a.new * a.range)), a.new + 1)]
+            if TOK and a.side_c: numbered(a.side_new, 0)
             q.put("ready")
             while not begin.value: await asyncio.sleep(.01)
             await asyncio.sleep(max(0, begin.value - now()))
@@ -213,11 +233,11 @@ def client(rank, nxt, begin, stop, q):
                     if stop.is_set(): break
                     live.append(asyncio.create_task(at(s, t, i, data, inj, True)))
                 await asyncio.gather(*live)
-            bg = asyncio.create_task(injector())
+            bg = asyncio.gather(injector(), *(beside(s, k) for k in range(rank, a.side_c, a.procs)))
             await asyncio.gather(*([at(s, t, i, d, reqs, True) for t, i, d in tasks] if a.rate else [slot(s, rank + a.procs * j) for j in range(loop_c)]))
             wall, cpu = now() - begin.value, sum(resource.getrusage(resource.RUSAGE_SELF)[:2]) - c0
             q.put("done"); await bg; tick.cancel()
-        return dict(reqs=reqs, inj=inj, lag=sorted(lag), cpu=cpu / wall)
+        return dict(reqs=reqs, inj=inj, side=side, lag=sorted(lag), cpu=cpu / wall)
     q.put(asyncio.run(run()))
 
 
@@ -278,9 +298,9 @@ def main():
             if done == a.procs: stop.set(); u1, t1 = server_usage(), now()
         else: parts.append(m)
     [p.join() for p in ps]
-    rs = sorted(r for p in parts for r in p["reqs"]); inj = [r for p in parts for r in p["inj"]]
-    ok = [r for r in rs if not r[6]]; bad = [r[6] for r in rs + inj if r[6]]
-    out = dict(tag=a.tag, **{k: v for k, v in vars(a).items() if k in ("prefix", "new", "out", "c", "rate", "batch", "inject_rate", "logprobs", "prompts", "procs", "seed", "range", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive")}, text=bool(a.text),
+    rs = sorted(r for p in parts for r in p["reqs"]); inj = [r for p in parts for r in p["inj"]]; side = sorted(r for p in parts for r in p["side"])
+    ok = [r for r in rs if not r[6]]; bad = [r[6] for r in rs + inj + side if r[6]]
+    out = dict(tag=a.tag, **{k: v for k, v in vars(a).items() if k in ("prefix", "new", "out", "c", "rate", "batch", "inject_rate", "logprobs", "prompts", "procs", "seed", "range", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive", "embed", "side_c", "side_batch", "side_new", "side_out")}, text=bool(a.text),
                failed=len(bad), error=bad[0] if bad else "")
     if ok:
         first, last = begin.value, max(r[2][-1] for r in ok); dur = last - first
@@ -295,6 +315,7 @@ def main():
         out |= stats(rs)
         out |= dict(prompt_tokens=[min(r[4] for r in ok), max(r[4] for r in ok)], hit_rate=round(sum(r[5] for r in ok) / tin, 4), warm_cached=cached)
     if inj: out["injected"] = dict(n=len(inj), **stats(inj))
+    if side and ok: out["side"] = dict(n=len(side), prompts_s=round(sum(not r[6] and r[2][-1] <= last for r in side) * a.side_batch / dur, 1), **stats(side))
     procs, thr = u1; n = t1 - t0 - .2
     use = sorted(((round((v[1] - u0[0].get(k, v)[1]) / n, 3), v[0]) for k, v in procs.items()), reverse=True)
     tu = sorted(((round((v[1] - u0[1].get(k, [0, 0])[1]) / n, 3), v[0]) for k, v in thr.items()), reverse=True)
@@ -305,7 +326,7 @@ def main():
                 client=dict(cores=[round(p["cpu"], 2) for p in parts], loop_lag_ms_p99=q_(lag, .99)[0] if lag else None, busy=max(p["cpu"] for p in parts) > .7))
     print(json.dumps(out))
     if a.raw:
-        with gzip.open(a.raw, "wt") as f: json.dump(dict(args=vars(a), begin=begin.value, reqs=rs, injected=inj), f)
+        with gzip.open(a.raw, "wt") as f: json.dump(dict(args=vars(a), begin=begin.value, reqs=rs, injected=inj, side=side), f)
     sys.exit(bool(bad) or not ok)
 
 

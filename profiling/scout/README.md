@@ -9,6 +9,9 @@ A benchmark that treats both sides alike: official models with real weights, the
 | `equiv.py`, `equiv_mm.py`, `dual.py` | Do both sides give the same answers? Run one before any timing. `equiv.py` and `dual.py` need two GPUs |
 | `runner.py` | Starts each setup, runs its workloads, saves one line per run. Continues where it stopped |
 | `pairs.py`, `analyze.py` | Tables, paired by repeat |
+| `report.py` | What users feel in one run: slowest request, longest pause, seconds without an answer |
+| `batch_answers.py` | The same answers for requests with many prompts, and for embeddings? |
+| `gc_diag.py`, `gc_site/` | How often and how long garbage collection stops each process. Not for timing |
 | `lcclient.py`, `mock_server.py`, `test_client.py` | The client that sends the requests, and the tests of its measurements |
 | `paths.py` | Where the two environments and the models are |
 
@@ -24,6 +27,9 @@ The blocks are defined at the top of `runner.py`.
 | `V2` | one | Qwen3-VL-8B-Instruct | New pictures and repeated questions |
 | `L1` | one | Qwen3-0.6B, or SmolLM2-360M on small GPUs | 20 logprobs per token |
 | `B1` | all | Qwen2.5-7B-Instruct-1M | 100,000 cached tokens and a short new part |
+| `G4`, `G8` | all | Qwen3-0.6B | 64 prompts per request, with 4 and 8 API servers, and chats beside such requests |
+| `G7` | all | Qwen2.5-7B-Instruct-1M | 64 and 8 prompts per request, and plain requests |
+| `GE` | all | Qwen3-Embedding-0.6B | Embeddings, 64 texts per request |
 
 `B3` to `B5` use more models, which `mkmachine.py` does not list. Add them to its table first.
 

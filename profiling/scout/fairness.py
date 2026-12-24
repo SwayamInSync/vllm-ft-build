@@ -90,6 +90,7 @@ def check_loaded(name, log):
     if x["args"] is None or x["config"] is None: return [f"{name}: its log does not show the settings it loaded"]
     bad += [f"{name}: loaded non-default {k}={x['args'][k]}" for k in x["args"] if k not in ALLOWED]
     for k, v in DEFAULTS.items():
+        if k == "cudagraph_mode" and "pooler_config=PoolerConfig" in x["config"]: v = "PIECEWISE"  # what vLLM itself picks for embedding models
         got = re.search(rf"'?\b{k}'?[=:] ?<?(?:\w+\.)?(\w+)", x["config"])
         if not got or got[1] != v: bad.append(f"{name}: {k} is {got[1] if got else 'unknown'}, vLLM ships {v}")
     if name.startswith("FT") and x["gil"]: bad.append(f"{name}: a module turned the GIL back on")
@@ -125,7 +126,7 @@ def check_results(lines):
         for c in P:
             f = C.get("FT" + c[1:], {})
             if set(C[c]) != set(f): bad.append(f"{w}: {c} ran {len(C[c])} times and FT{c[1:]} {len(f)}")
-        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive", "tool", "ratio", "text"):
+        for field in ("prompts", "range", "new", "out", "prefix", "c", "batch", "inject_rate", "logprobs", "images", "images_min", "image_size", "turns", "sticky", "inject_images", "arrive", "embed", "side_c", "side_batch", "side_new", "side_out", "tool", "ratio", "text"):
             v = {json.dumps(x.get(field)) for R in C.values() for x in R.values()}
             if len(v) > 1: bad.append(f"{w}: setups got a different {field}: {sorted(v)}")
         for rep in {r for R in C.values() for r in R}:

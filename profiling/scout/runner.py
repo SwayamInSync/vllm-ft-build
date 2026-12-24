@@ -9,10 +9,11 @@ import argparse, json, os, re, signal, subprocess as sp, sys, time, urllib.reque
 from pathlib import Path
 
 import fairness, vbench
-from paths import FT_DIR, FT_PY as FT, HF_HOME, STOCK_PY as STOCK
+from paths import FT_DIR, FT_PY as FT, HF_HOME, REPO, STOCK_PY as STOCK
 
 HERE = Path(__file__).resolve().parent
 K = 1000
+FTG = str(Path(os.environ.get("FTG_DIR", REPO / "env/ftg")) / ".venv/bin/python")
 GATE = True  # off only for devbox rehearsals with stand-in models, whose results are marked and never tabled
 
 
@@ -65,12 +66,23 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
         "vllm bench: 1 picture of 1280x720, 64 > 16, c64": bench(0, 64, 16, 64, 1200, images=1, image_size="1280x720"),
         "6 questions about 1 picture, c64": pics(64, 32, 64, 1, "mix", turns=6), "6 questions about 4 screenshots, c32": pics(64, 32, 32, 4, "1920x1080", turns=6)}, 35, 3),
 }
+BLOCKS |= {  # requests with many prompts, and the users beside them: where garbage collection froze the fork before patch 11
+    "G4": (["0.6B"], ["P4", "FT4"], {
+        "64 prompts per request, 32 > 1, c16": cell(0, 32, 1, 16, 64) | dict(window=60),
+        "chats 512 > 256, c32, beside 8 batch requests": cell(0, 512, 256, 32, range=V) | dict(side=(8, 64, 32, 1), window=90),
+        "32 > 1, c256": cell(0, 32, 1, 256) | dict(window=20)}, 60, 3),
+    "G8": (["0.6B"], ["P8", "FT8"], {"64 prompts per request, 32 > 1, c16": cell(0, 32, 1, 16, 64) | dict(window=60)}, 60, 3),
+    "GE": (["E0.6B"], ["P4", "FT4"], {"embeddings, 64 texts of 128 per request, c32": cell(0, 128, 1, 32, 64, range=V) | dict(embed=True, window=100)}, 100, 3),
+    "G7": (["7B-1M"], ["P4", "FT4"], {
+        "64 prompts per request, 32 > 1, c16": cell(0, 32, 1, 16, 64) | dict(window=200), "8 prompts per request, 512 > 64, c16": cell(0, 512, 64, 16, 8, range=V) | dict(window=40),
+        "vllm bench: 1K > 256, c64": bench(0, 1024, 256, 64, 1200, warm=64)}, 60, 3),
+}
 ONE_GPU = ("V2", "L1", "L1bench")
 
 
 def config(name):
-    """Plan name to (python, environment, arguments). FT only: h1 is one hash thread per engine, -h, -m and -s switch an option off, -x, -p and +p set the threads that API servers share."""
-    m = re.fullmatch(r"(P(?=\d+$)|FT-MP|FT)(\d+)(h1)?( -h)?( -m)?( -s| -x| -p| \+p)?", name)
+    """Plan name to (python, environment, arguments). FT only: h1 is one hash thread per engine, -h, -m and -s switch an option off, -x, -p and +p set the threads that API servers share. +g is a second build of the fork in env/ftg (FTG_DIR), to time a change before it goes in."""
+    m = re.fullmatch(r"(P(?=\d+$)|FT-MP|FT)(\d+)(h1)?( -h)?( -m)?( -s| -x| -p| \+p| \+g)?", name)
     if not m: raise ValueError(name)
     kind, n, h1, no_h, no_m, shared = m.groups()
     args = ["--api-server-count", n]
@@ -80,8 +92,8 @@ def config(name):
     if h1: env["VLLM_FT_PREHASH_THREADS"] = "h1"  # one per engine, filled in by serve_cmd
     if no_h: env["VLLM_FT_PREHASH_THREADS"] = "0"
     if no_m: env["VLLM_FT_MODEL_THREAD"] = "0"
-    env |= {None: {}, " -s": {"VLLM_FT_ENCODE_THREADS": "0", "VLLM_FT_MM_THREADS": "0"}, " -x": {"VLLM_FT_ENCODE_THREADS": n}, " -p": {"VLLM_FT_MM_THREADS": n}, " +p": {"VLLM_FT_MM_THREADS": "8"}}[shared]
-    return (STOCK if kind == "P" else FT), env, args
+    env |= {None: {}, " -s": {"VLLM_FT_ENCODE_THREADS": "0", "VLLM_FT_MM_THREADS": "0"}, " -x": {"VLLM_FT_ENCODE_THREADS": n}, " -p": {"VLLM_FT_MM_THREADS": n}, " +p": {"VLLM_FT_MM_THREADS": "8"}, " +g": {}}[shared]
+    return (STOCK if kind == "P" else FTG if shared == " +g" else FT), env, args
 
 
 def base_env(gpus):
@@ -162,6 +174,8 @@ def client(m, srv, c, prompts, seed, tag, raw=""):
     if c.get("inject_images"): cmd += ["--inject-rate", str(c["inject"]), "--inject-images", str(c["inject_images"]), "--inject-new", "64"]
     elif c["inject"]: cmd += ["--inject-rate", str(c["inject"]), "--inject-prefix", str(m.get("inject_prefix", 100 * K))]
     if c.get("logprobs"): cmd += ["--logprobs", str(c["logprobs"])]
+    if c.get("embed"): cmd += ["--embed"]
+    if c.get("side"): cmd += [x for k, v in zip(("c", "batch", "new", "out"), c["side"]) for x in (f"--side-{k}", str(v))]
     if c.get("arrive"): cmd += ["--arrive", str(c["arrive"])]
     if raw: cmd += ["--raw", str(raw)]
     r = sp.run(cmd, capture_output=True, text=True, env=base_env(srv.gpus))
@@ -178,7 +192,7 @@ def prompts_only(m, a):
 
 def main():
     ap = argparse.ArgumentParser(); ap.add_argument("machine"); ap.add_argument("out"); ap.add_argument("--blocks", default=",".join(BLOCKS)); ap.add_argument("--prompts-only", action="store_true", help="build the prompts of vLLM's tool and stop")
-    ap.add_argument("--deadline", type=float, default=0); ap.add_argument("--dry", action="store_true"); ap.add_argument("--configs", default="", help="only these setups of a block"); ap.add_argument("--reps", type=int, default=0)
+    ap.add_argument("--deadline", type=float, default=0); ap.add_argument("--dry", action="store_true"); ap.add_argument("--configs", default="", help="only these setups of a block, and any that ends in +g"); ap.add_argument("--reps", type=int, default=0)
     a = ap.parse_args(); m = json.load(open(a.machine)); m.setdefault("port", 8600); m.setdefault("prompts", str(Path(a.machine).resolve().parent / "prompts")); out = Path(a.out); (out / "logs").mkdir(parents=True, exist_ok=True); (out / "raw").mkdir(exist_ok=True)
     if a.prompts_only: return prompts_only(m, a)
     plan_f, res_f = out / "plan.json", out / "results.jsonl"
@@ -194,7 +208,7 @@ def main():
         with open(res_f, "a") as f: f.write(json.dumps({"key": key, "t": round(time.time()), **r}) + "\n"); f.flush(); os.fsync(f.fileno())
 
     for b in a.blocks.split(","):
-        models, configs, cells, window, reps = BLOCKS[b]; window, reps = m.get("window_s", window), a.reps or m.get("reps", reps); configs = [x for x in configs if not a.configs or x in a.configs.split(",")]
+        models, configs, cells, window, reps = BLOCKS[b]; window, reps = m.get("window_s", window), a.reps or m.get("reps", reps); configs = [x for x in configs if not a.configs or x in a.configs.split(",")] + [x for x in a.configs.split(",") if x.endswith("+g")]
         for model in models:
             if model not in m["models"]: say("no", model, "on this machine, block", b, "skipped"); continue
             mdl = m["models"][model]; gpus = mdl.get("gpus", m["gpus"]).split(",")[0] if b in ONE_GPU else mdl.get("gpus", m["gpus"]); m["tokenizer"] = mdl["path"]
@@ -231,7 +245,7 @@ def main():
                                 w = client(m, srv, c, few * (2 if c["out"] > 500 or c.get("turns", 1) > 1 else 4), 800 + i, "size")
                                 if w["failed"]: say("FAILED", tag, x, w["error"][:300], "see", srv.log); return 1
                                 rate = (w.get("steady") or w)["req_s"] / c["batch"]
-                                plan[k] = up(max(c["c"] * (4 if c["out"] >= 1000 else 10), round(rate * window))); plan_f.write_text(json.dumps(plan, indent=1))
+                                plan[k] = up(max(c["c"] * (4 if c["out"] >= 1000 else 10), round(rate * (m.get("window_s") or c.get("window", window))))); plan_f.write_text(json.dumps(plan, indent=1))
                             r = client(m, srv, c, plan[k], 10 * rep + i, tag, out / "raw" / f"{tag}.{i}.json.gz")
                             if p := srv.problems(): r["log_problems"] = p
                             save((b, model, name, rep, x), {"warm_failed": warm["failed"], "start_s": srv.start_s, **r})

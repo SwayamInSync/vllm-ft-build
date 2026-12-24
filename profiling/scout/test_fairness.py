@@ -20,7 +20,7 @@ check("a speed variable on stock", cmd("P4", env={"VLLM_USE_DEEP_GEMM": "0"}), "
 check("an allocator preloaded on stock", cmd("P4", env={"LD_PRELOAD": "libtcmalloc.so"}), "LD_PRELOAD")
 try: runner.config("P4x"); check("runner accepts P4x", [], "refused")
 except ValueError: check("runner refuses P4x", ["refused"], "refused")
-for bad in ("P4 -s", "P4 -x", "P2 -p", "P2 +p"):
+for bad in ("P4 -s", "P4 -x", "P2 -p", "P2 +p", "P4 +g"):
     try: runner.config(bad); check(f"runner accepts {bad}", [], "refused")
     except ValueError: check(f"runner refuses {bad}", ["refused"], "refused")
 check("a fork variant has stock's options", cmd("FT4 -s"), None)
@@ -33,6 +33,9 @@ def logs(name, side, *swap):
 P, F = T / "P1.log", T / "FT4.log"
 check("real logs, stock", f.check_loaded("P1", P), None); check("real logs, FT", f.check_loaded("FT4", F), None); check("real logs, pair", f.check_pair("P1", P, "FT4", F), None)
 off = ("CompilationMode.VLLM_COMPILE: 3", "CompilationMode.NONE: 0")
+pool = ("pooler_config=None", "pooler_config=PoolerConfig(task=None)"); piece = ("FULL_AND_PIECEWISE", "PIECEWISE")
+check("an embedding model with vLLM's own graph setting", f.check_loaded("P1", logs("pool", "P1", pool, piece)), None)
+check("the embedding models' graph setting on another model", f.check_loaded("P1", logs("piece", "P1", piece)), "cudagraph_mode")
 check("both sides loaded compile off", f.check_loaded("P1", logs("c", "P1", off)), "mode is NONE")
 check("only FT loaded compile off", f.check_pair("P1", P, "FT4", logs("c", "FT4", off)), "different engine settings")
 check("graphs differ", f.check_loaded("P1", logs("g", "P1", ("CUDAGraphMode.FULL_AND_PIECEWISE", "CUDAGraphMode.FULL_DECODE_ONLY"))), "cudagraph_mode")
