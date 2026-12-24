@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 5 Aug 2026 19:38:17 +0530
-Subject: [PATCH 22/54] Profiling: preserve untraced output fast path
+Subject: [PATCH 22/55] Profiling: preserve untraced output fast path
 
 Keep the original serial output routine unchanged when detailed stage tracing is inactive. Dispatch to a separate instrumented copy only during an active trace so benchmark measurements do not enter no-op context managers.
 ---

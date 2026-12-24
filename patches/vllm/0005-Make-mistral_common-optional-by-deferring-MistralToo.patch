@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Sun, 7 Jun 2026 18:48:36 -0700
-Subject: [PATCH 05/54] Make mistral_common optional by deferring
+Subject: [PATCH 05/55] Make mistral_common optional by deferring
  MistralToolCall import
 
 Defer import of MistralToolCall so that we don't import mistral_common

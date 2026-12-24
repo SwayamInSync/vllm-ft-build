@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 32/54] FT-12: Capture CUDA graphs on the engine's own stream
+Subject: [PATCH 32/55] FT-12: Capture CUDA graphs on the engine's own stream
 
 ---
  vllm/v1/worker/gpu/cudagraph_utils.py | 7 ++++++-

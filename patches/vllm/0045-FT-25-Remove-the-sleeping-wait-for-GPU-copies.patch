@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:59 +0530
-Subject: [PATCH 45/54] FT-25: Remove the sleeping wait for GPU copies
+Subject: [PATCH 45/55] FT-25: Remove the sleeping wait for GPU copies
 
 ---
  vllm/v1/worker/gpu_model_runner.py | 25 ++-----------------------

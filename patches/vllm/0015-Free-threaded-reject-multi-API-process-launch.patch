@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Thu, 30 Jul 2026 21:10:00 +0530
-Subject: [PATCH 15/54] Free-threaded: reject multi-API process launch
+Subject: [PATCH 15/55] Free-threaded: reject multi-API process launch
 
 The in-process client owns its EngineCore replicas locally. Launching it
 through vllm's multi-API process path makes every API child construct another
