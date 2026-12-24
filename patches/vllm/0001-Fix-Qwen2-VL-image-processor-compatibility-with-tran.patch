@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Amineh Dadsetan <amineh.dadsetan@gmail.com>
 Date: Sun, 22 Feb 2026 17:26:48 -0800
-Subject: [PATCH 01/55] Fix Qwen2-VL image processor compatibility with
- transformers 4.57.1
+Subject: [PATCH] Fix Qwen2-VL image processor compatibility with transformers
+ 4.57.1
 
 ---
  vllm/model_executor/models/qwen2_vl.py | 2 +-

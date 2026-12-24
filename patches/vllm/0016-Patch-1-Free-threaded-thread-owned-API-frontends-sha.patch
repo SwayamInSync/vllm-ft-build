@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Fri, 31 Jul 2026 19:38:15 +0530
-Subject: [PATCH 16/55] Patch 1: Free-threaded thread-owned API frontends
- sharing one engine pool
+Subject: [PATCH] Patch 1: Free-threaded thread-owned API frontends sharing one
+ engine pool
 
 ---
  vllm/entrypoints/cli/serve.py                 |  10 +-

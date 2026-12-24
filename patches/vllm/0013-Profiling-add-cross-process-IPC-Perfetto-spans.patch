@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 3 Aug 2026 06:27:21 +0530
-Subject: [PATCH 13/55] Profiling: add cross-process IPC Perfetto spans
+Subject: [PATCH] Profiling: add cross-process IPC Perfetto spans
 
 Add opt-in, shared-window spans for API/Core ZMQ and Core/Worker shared-memory traffic, with process-safe flushing for stock API2 captures.
 ---

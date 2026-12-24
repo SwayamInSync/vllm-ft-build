@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Sat, 6 Jun 2026 10:49:35 -0700
-Subject: [PATCH 04/55] Fall back to native sampler when flashinfer is not
- installed
+Subject: [PATCH] Fall back to native sampler when flashinfer is not installed
 
 v0.22.1 flipped VLLM_USE_FLASHINFER_SAMPLER from opt-in (None) to
 default-on (True). On CUDA with the env var unset, TopKTopPSampler now

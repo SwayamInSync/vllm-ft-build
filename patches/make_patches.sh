@@ -5,7 +5,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd); TREE=${TREE:-$HERE/../env/ft/vllm}; BASE=0decac0d96c42b49572498019f0a0e3600f50398
 rm -rf "$HERE/vllm.new"
-git -C "$TREE" format-patch -q --zero-commit --no-signature -o "$HERE/vllm.new" "$BASE..HEAD"
+git -C "$TREE" format-patch -q -N --zero-commit --no-signature -o "$HERE/vllm.new" "$BASE..HEAD"
 n=$(git -C "$TREE" rev-list --count "$BASE..HEAD"); m=$(find "$HERE/vllm.new" -name '*.patch' | wc -l)
 [ "$n" = "$m" ] || { echo "$n commits but $m files"; exit 1; }
 idx=$(mktemp -u); export GIT_INDEX_FILE=$idx

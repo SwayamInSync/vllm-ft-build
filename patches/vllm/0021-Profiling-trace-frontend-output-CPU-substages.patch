@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 5 Aug 2026 19:17:05 +0530
-Subject: [PATCH 21/55] Profiling: trace frontend output CPU substages
+Subject: [PATCH] Profiling: trace frontend output CPU substages
 
 Add opt-in live spans around stats, detokenization, logprob conversion, RequestOutput construction, collector publication, and finish bookkeeping so frontend backpressure can be attributed without post-hoc trace edits.
 ---

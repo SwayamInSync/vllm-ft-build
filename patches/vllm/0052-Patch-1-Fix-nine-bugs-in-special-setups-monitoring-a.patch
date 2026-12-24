@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:40:54 +0530
-Subject: [PATCH 52/55] Patch 1: Fix nine bugs in special setups, monitoring
- and administration
+Subject: [PATCH] Patch 1: Fix nine bugs in special setups, monitoring and
+ administration
 
 ---
  tests/v1/engine/test_ft_inproc.py             | 474 +++++++++++++++++-

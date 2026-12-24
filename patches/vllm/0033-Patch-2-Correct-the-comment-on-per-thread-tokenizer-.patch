@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 33/55] Patch 2: Correct the comment on per-thread tokenizer
- copies
+Subject: [PATCH] Patch 2: Correct the comment on per-thread tokenizer copies
 
 ---
  vllm/tokenizers/hf.py | 18 +++++++++---------

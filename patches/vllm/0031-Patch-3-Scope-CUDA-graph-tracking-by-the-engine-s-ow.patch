@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 31/55] Patch 3: Scope CUDA graph tracking by the engine's own
- device
+Subject: [PATCH] Patch 3: Scope CUDA graph tracking by the engine's own device
 
 ---
  vllm/v1/worker/gpu_model_runner.py | 10 ++++++----

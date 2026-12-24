@@ -1,8 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:59 +0530
-Subject: [PATCH 43/55] Cleanup: Remove the sampler fallback for a missing
- FlashInfer
+Subject: [PATCH] Cleanup: Remove the sampler fallback for a missing FlashInfer
 
 ---
  vllm/v1/sample/ops/topk_topp_sampler.py | 66 +++++++++----------------

@@ -7,7 +7,7 @@ set -euo pipefail
 . "$(dirname "$0")/common.sh"
 FORK_URL=${FORK_URL:-https://github.com/SwayamInSync/vllm.git}
 FORK_BRANCH=vllm-ft-v0.22.1
-FORK_COMMIT=${FORK_COMMIT:-64385ae283f9f747356377e3e71b5f6c23937954}
+FORK_COMMIT=${FORK_COMMIT:-55dcbfcac5b1978b1c9b92d2147daca35a999efe}
 MODE=package; [ "${1:-}" = --dev ] && MODE=dev
 
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}; export CUDA_PATH=$CUDA_HOME PATH=$CUDA_HOME/bin:$PATH

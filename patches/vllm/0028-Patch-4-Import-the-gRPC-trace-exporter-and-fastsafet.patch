@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 28/55] Patch 4: Import the gRPC trace exporter and
- fastsafetensors only when used
+Subject: [PATCH] Patch 4: Import the gRPC trace exporter and fastsafetensors
+ only when used
 
 ---
  .../model_loader/weight_utils.py              | 19 ++++++++++++-------

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 04:19:42 +0530
-Subject: [PATCH 07/55] Experiment: Free-threaded CPU-side serving
- optimizations (gated, default-off)
+Subject: [PATCH] Experiment: Free-threaded CPU-side serving optimizations
+ (gated, default-off)
 
 Three optional free-threading optimizations for the online serving path,
 each behind an environment flag and defaulting to existing behavior so GIL

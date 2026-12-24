@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Mon, 6 Apr 2026 22:22:26 +0000
-Subject: [PATCH 03/55] Patch 3: Include device index in compile cache paths
+Subject: [PATCH] Patch 3: Include device index in compile cache paths
 
 The inductor and AOT compile cache paths use rank and data-parallel
 index but not the CUDA device index.  When multiple engines run on

@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 09:54:58 +0530
-Subject: [PATCH 29/55] Patch 6: Make shared Python objects immortal when the
- engines start
+Subject: [PATCH] Patch 6: Make shared Python objects immortal when the engines
+ start
 
 ---
  vllm/v1/engine/async_inproc_client.py |   4 +

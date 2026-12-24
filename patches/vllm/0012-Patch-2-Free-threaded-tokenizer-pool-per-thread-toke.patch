@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Mon, 20 Jul 2026 19:56:11 +0530
-Subject: [PATCH 12/55] Patch 2: Free-threaded tokenizer pool: per-thread
- tokenizer copies (gated, default-off)
+Subject: [PATCH] Patch 2: Free-threaded tokenizer pool: per-thread tokenizer
+ copies (gated, default-off)
 
 maybe_make_thread_pool routes every public tokenizer call through a shared
 queue.Queue, borrowing a copy with get_nowait and returning it with a blocking

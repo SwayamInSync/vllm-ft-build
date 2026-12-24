@@ -1,8 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 10:05:24 +0530
-Subject: [PATCH 55/55] Patch 10: Prepare images on up to eight threads, even
- with fewer API servers
+Subject: [PATCH] Patch 10: Prepare images on up to eight threads, even with
+ fewer API servers
 
 ---
  tests/v1/engine/test_ft_inproc.py | 9 +++++----

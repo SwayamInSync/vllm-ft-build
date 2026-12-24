@@ -2,21 +2,21 @@
 
 Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 December 2026 by reading every diff. **Update it in the same sitting as any code change**, then run `python3 patch_log_check.py`, which fails if a changed file, option or patch file is missing here.
 
-**In short:** ten patches. On top come code for profiling, one experiment that is switched off, and patches to five dependencies. Eight more changes were tried and taken out on 23 December 2026.
+**In short:** eleven patches. On top come code for profiling, one experiment that is switched off, and patches to five dependencies. Eight more changes were tried and taken out on 23 December 2026.
 
 - **A patch is one major change.** It can take several commits: its first version, improvements and fixes.
 - **A commit's title names its patch,** for example "Patch 10: Prepare images on up to eight threads". The other titles start with "Profiling", "Experiment" (tried, now off or taken out) or "Cleanup". Four early commits by Amineh Dadsetan and Neil Schemenauer keep their own titles, the cleanup commits undo them.
 - **FT numbers** name single parts inside a patch. Until 24 December 2026 they were the titles of the commits, and older notes still use them. No new ones are given.
 
 - **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), in `env/ft/vllm` after `repro/build_ft.sh`.
-- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 55 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
+- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 56 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
 - **On GitHub** since 23 December 2026. How to build and test it: [`repro/README.md`](../repro/README.md).
 - **New work:** a new major change gets the next patch number. A fix or an improvement is a new commit with the number of the patch it belongs to. Then run `make_patches.sh` in `patches/`, which writes the files again from the commits.
 - `FT_BACKLOG.md`, `VLM_PLAN.md`, the H200 result folders and `patches/old/`, named below, are working notes that are not in this repository. The R and P numbers come from that backlog.
 - **Authors:** Amineh Dadsetan (FT-01, FT-02), Neil Schemenauer (FT-03, FT-04, FT-10 and ten of the Triton patches), SwayamInSync (the rest). Credit all three in the blog.
 - **Effects** come from the 2× RTX 2060 development machine unless they say H200. They show what one change does and are not benchmark results. Those from before 22 December were measured with `torch.compile` off on both sides.
 
-## The ten patches
+## The eleven patches
 
 | Patch | Major change | In one line | Commits | Parts |
 |---|---|---|---|---|
@@ -30,6 +30,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 | 8 | [**Hash long prompts on helper threads**](#patch-8-hash-long-prompts-on-helper-threads) | The engine keeps stepping while a long prompt is hashed | 35 | FT-20 |
 | 9 | [**Shared tokenizing threads**](#patch-9-shared-tokenizing-threads) | Every prompt is its own job on one pool for all API threads | 53 | FT-47 |
 | 10 | [**Shared picture preparation**](#patch-10-shared-picture-preparation) | One picture processor and cache for all API threads, with up to eight threads | 54, 55 | FT-48, FT-49 |
+| 11 | [**No garbage from requests with several prompts**](#patch-11-no-garbage-from-requests-with-several-prompts) | The server no longer stands still for seconds while Python collects garbage | 56 | — |
 
 ## The path of one request, and which patch does what
 
@@ -150,6 +151,14 @@ One library that does not declare support for running without the GIL switches i
 | FT-48 | **API threads share one picture processor:** its cache and its threads, one for each API thread until FT-49 | Each API server prepares pictures on one thread and keeps them in a cache of its own. A question that lands on another API server prepares the same picture again, about 50 ms for 1280x720, and a busy thread is not helped by an idle one | The picture step alone, 6 questions per picture (RTX 2060 machine, no GPU work): 2 API threads 124 and 122 → 223 and 216 questions/s, 8 API threads 157 and 155 → 571 and 573. Repeat pictures found in the cache: 80% → 100% and 30% → 100%. Memory with 8 API threads 22.2 → 14.4 GB. **2× H200,** Qwen3-VL-8B: new pictures 51.9 → 51.7 and 52.1 → 52.0 req/s with 2 and 8 API threads (full GPU, no loss), 6 questions about one picture 74.4 → 78.7 and 78.4 → 79.9, about 4 screenshots 9.6 → 9.8 and 11.7 → 14.0. With 2 API threads the median first token of a new picture is 10% later, the whole request is not | on | commit 54; `multimodal/ft_shared.py`, `multimodal/cache.py`, `multimodal/processing/processor.py`, `renderers/base.py`, `utils/ft_threads.py` |
 | FT-49 | **Up to 8 threads prepare pictures,** also with fewer API threads: a quarter of the CPUs the server may use, at most 8 | With one or two API threads, one or two threads prepared all pictures. On the H200 with one GPU and one API thread that thread was busy 97 to 99% of the time, and the fork did 16 new pictures/s against stock's 20 to 21 | **2× H200,** 2 API threads, 2 → 8 threads: new pictures 51.7 → 52.0 req/s, 6 questions about one picture 78.7 → 81.6, about 4 screenshots 9.8 → 13.2. RTX 2060, one API thread, 1 → 8: 59 → 148 and 195 → 250 req/s where preparing is the limit, 0.998 and 0.990 (± 0.009) where the GPU is. **Costs:** on a full GPU the median answer can come later, 602 → 723 ms to the first token of a new picture on the H200 (the whole request is not later), 282 → 298 ms for a whole repeated question on the RTX 2060. 1 to 1.5 GB more memory on the H200, up to 6 GB on the RTX 2060 at 2.5 times the speed. **One API thread is not measured on the H200 yet** | on | commit 55; `ft_config.py` |
 
+## Patch 11: No garbage from requests with several prompts
+
+| What it does | Why | Measured effect | State | Where |
+|---|---|---|---|---|
+| **When a request holds several prompts, their answers are merged without leaving garbage behind.** The merge now looks at a finished task's error instead of raising it | vLLM merges the answers of one request in `merge_async_iterators`. When a prompt had no more answers, the error that says so was raised inside that function. The error then held the function, the function held the task, and the task held the error, so Python could not free any of them without its garbage collector: about 3.5 objects per prompt. Stock leaves the same garbage, but regular Python collects it often and in small pieces. Free-threaded Python waits until new objects are a quarter of all objects, here about 1.2 million, and then stops the server for seconds | **2× H200,** 64 prompts per request, slowest request on the fork before → after, stock in brackets: Qwen3-0.6B with 4 API threads 4.06 → 0.20 s (0.25), with 8 7.10 → 0.20 s (0.43), embeddings 1.92 → 0.66 s (0.78), Qwen2.5-7B 4.44 → 0.49 s (0.73). Chats beside such requests stood still for up to 5.20 s, now 0.07 (0.04). With 8 API threads 13,163 → 15,443 prompts/s (13,879), all of it time that is no longer lost. No cost found on loads that never froze: 1.01, 1.00 and 0.995 | on, no switch | commit 56; `utils/async_utils.py` |
+
+**What it does not cover:** a client that leaves in the middle of an answer still leaves garbage behind, on stock too. The cause is in `anyio`, a dependency. An error in the middle of an answer does as well.
+
 ## Every option and its default
 
 `ft_config.py` sets the defaults when the GIL is off. An environment variable that is already set wins.
@@ -174,7 +183,7 @@ One library that does not declare support for running without the GIL switches i
 | `VLLM_FT_ALLOW_GIL_MODULES` | 0 | Patch 4. 1 stops hiding the three libraries |
 | all others | off | experiment and profiling |
 
-Patches 3 and 5 have no switch.
+Patches 3, 5 and 11 have no switch.
 
 ## Experiment that is still in the code, switched off
 
@@ -211,7 +220,8 @@ All versions equal stock's, except `tokenizers`.
 
 | Backlog | Problem | Plan |
 |---|---|---|
-| R14 | **Garbage collection can freeze the server for seconds** at very high request rates. FT only | first to fix |
+| R14 | **Many clients that leave in the middle of an answer can still make garbage collection freeze the server.** FT only. The other source, requests with several prompts, is fixed by patch 11 | part 2, in `anyio` and CPython |
+| H17 | On Qwen3-0.6B, chats beside requests of 64 prompts are slower than on stock: 11 against 15 chats/s on 2× H200 | not looked into yet |
 | R15 | The first output token of a long prompt decodes the whole prompt again, about 30 ms at 100K tokens. Stock 0.22.1 has it too, and vLLM 0.35.0 has fixed it | port upstream's fix |
 | R18 | One thread prepares all pictures of an API thread, and memory faults slow it down with large pictures | several threads |
 | R11 | API threads slow each other down on shared objects, more than FT-17 covers | part 2, in CPython |
@@ -234,7 +244,7 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 
 ## Tests
 
-`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 55), 89 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27 and FT-33 to FT-49. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
+`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 56), 91 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27, FT-33 to FT-49 and patch 11. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
 
 ## Change history
 
@@ -257,3 +267,4 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 | 24 Dec 2026 | **FT-47 and FT-48 measured on 2× H200** against stock and against the fork without them, 126 timed runs. Both stay on. Built from the public repositories, 88 tests pass there |
 | 24 Dec 2026 | **FT-49: up to 8 picture threads by default** (H16), the user's decision after the H200 run. 89 tests, two of them fail with the old default. Answers match stock as closely as stock matches itself, with one and with two API threads |
 | 24 Dec 2026 | **Commits regrouped into ten patches** (user's decision): a patch is one major change, and several commits can belong to it. Only titles changed, the code of every commit is the same. The commits with the old titles stay available as tag `ft-numbered-20261224` |
+| 24 Dec 2026 | **Patch 11: no garbage from requests with several prompts** (R14), after 72 timed runs on 2× H200. 91 tests. One of the two new ones fails on the old code, and each of two wrong versions is caught. Answers match stock as closely as stock matches itself: 515 of 528 under load, stock against itself also 515 |
