@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:58 +0530
+Subject: [PATCH 36/55] Patch 1: Allow any number of engines with several API
+ threads
+
+---
+ vllm/entrypoints/openai/ft_threaded_api_server.py |  2 --
+ vllm/v1/engine/ft_sharded_frontend.py             | 10 ++++++----
+ vllm/v1/engine/output_processor.py                | 13 +++++++++----
+ 3 files changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
+index 4fabeafe8..708ff1453 100644
+--- a/vllm/entrypoints/openai/ft_threaded_api_server.py
++++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
+@@ -108,8 +108,6 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
+         raise ValueError("threaded frontend launcher requires at least two threads")
+     if os.getenv("VLLM_FT_INPROC", "0") != "1":
+         raise ValueError("VLLM_FT_API_THREADS requires VLLM_FT_INPROC=1")
+-    if int(os.getenv("VLLM_FT_INPROC_ENGINES", "1") or "1") != 2:
+-        raise ValueError("threaded frontend research mode requires exactly two engines")
+     if not args.disable_log_stats:
+         raise ValueError("threaded frontend research mode requires --disable-log-stats")
+     if getattr(args, "enable_server_load_tracking", False):
+diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
+index 02636ee70..8714cf007 100644
+--- a/vllm/v1/engine/ft_sharded_frontend.py
++++ b/vllm/v1/engine/ft_sharded_frontend.py
+@@ -30,7 +30,10 @@ from __future__ import annotations
+ import threading
+ 
+ from vllm.logger import init_logger
+-from vllm.v1.engine.output_processor import OutputProcessor
++from vllm.v1.engine.output_processor import (
++    OutputProcessor,
++    enable_threadsafe_collector,
++)
+ from vllm.v1.metrics.stats import IterationStats
+ 
+ logger = init_logger(__name__)
+@@ -51,6 +54,7 @@ class ShardedOutputProcessor:
+         tracing_enabled: bool,
+         num_shards: int,
+     ):
++        enable_threadsafe_collector()
+         self._client = client
+         self._num_shards = num_shards
+         self._log_stats = log_stats
+@@ -85,9 +89,7 @@ class ShardedOutputProcessor:
+         if idx is None:
+             idx = self._client.pick_engine(request)
+         with self._shard_locks[idx]:
+-            self.shards[idx].add_request(
+-                request, prompt, parent_req, index, queue
+-            )
++            self.shards[idx].add_request(request, prompt, parent_req, index, queue)
+         with self._lock:
+             self._req_shard[request.request_id] = idx
+         return idx
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+index 7cacf173d..268514037 100644
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -45,10 +45,15 @@ from vllm.v1.metrics.stats import (
+ # shared empty CPU tensor used as a placeholder pooling output
+ EMPTY_CPU_TENSOR = torch.empty(0, device="cpu")
+ 
+-# When the free-threaded sharded frontend runs process_outputs on worker
+-# threads (VLLM_FT_FRONTEND_SHARDS > 1), RequestOutputCollector.put is called
+-# off the event loop and must marshal the ready-event set back onto the loop.
+-_FT_THREADSAFE_COLLECTOR = int(os.environ.get("VLLM_FT_FRONTEND_SHARDS", "0") or "0") > 1
++# Set by the free-threaded sharded frontend, which runs process_outputs on
++# worker threads: RequestOutputCollector.put is then called off the event loop
++# and must marshal the ready-event set back onto the loop.
++_FT_THREADSAFE_COLLECTOR = False
++
++
++def enable_threadsafe_collector() -> None:
++    global _FT_THREADSAFE_COLLECTOR
++    _FT_THREADSAFE_COLLECTOR = True
+ 
+ 
+ class _NullCtx:

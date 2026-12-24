@@ -1,4 +1,4 @@
-"""Fails if PATCH_LOG.md misses a changed file, a fork option or a patch, or if patches and commits do not match. Run it after every change to the fork."""
+"""Fails if PATCH_LOG.md misses a changed file, a fork option or a commit, if a commit's title does not name its patch, or if stored files and commits do not match. Run it after every change to the fork."""
 import re, subprocess, sys
 from pathlib import Path
 
@@ -15,10 +15,16 @@ if extra := {o for o in opts if o not in log}: bad.append(f"options not in the l
 for d in (x for x in PATCHES.iterdir() if x.is_dir() and x.name not in ("vllm", "triton")):  # dependencies; patches/triton belongs to the Docker build
     row = next((l for l in log.splitlines() if f"patches/{d.name}/`" in l), ""); n = len(list(d.glob("*.patch")))
     if not row or f"{n:04d}" not in row: bad.append(f"the {n} patches in patches/{d.name} are not in the log")
+table = re.split(r"^## The \w+ patches$", log, flags=re.M)[1].split("\n## ")[0]  # patch number -> its commits
+major = {int(c[1]): {int(x) for x in re.findall(r"\d+", c[4])} for l in table.splitlines() if re.match(r"\| \d+ \|", l) for c in [l.split("|")]}
+named = {int(x) for m in re.findall(r"commits? ((?:\d+(?:, | and )?)+)", log) for x in re.findall(r"\d+", m)}
 subjects, stored = git("log", "--reverse", "--format=%s", f"{BASE}..HEAD"), sorted((PATCHES / "vllm").glob("*.patch"))
-if len(subjects) != len(stored): bad.append(f"{len(subjects)} commits but {len(stored)} patch files: run make_patches.sh")
+if len(subjects) != len(stored): bad.append(f"{len(subjects)} commits but {len(stored)} files: run make_patches.sh")
 for i, (s, f) in enumerate(zip(subjects, stored), 1):
     title = re.search(r"^Subject: \[PATCH[^\]]*\] (.*(?:\n .*)*)", f.read_text(), re.M)[1].replace("\n", "")
-    if f"{i:04d}" != f.name[:4] or title != s: bad.append(f"patch {f.name} is not commit {i}: {s}")
-    if f"{i:04d}" not in log: bad.append(f"patch {i:04d} is not in the log: {s}")
-print("\n".join(bad) if bad else f"PATCH_LOG.md covers {len(files)} changed files, {len(opts)} options and {len(stored)} patches, each equal to its commit"); sys.exit(bool(bad))
+    if f"{i:04d}" != f.name[:4] or title != s: bad.append(f"file {f.name} is not commit {i}: {s}")
+    kind = re.match(r"(Patch \d+|Profiling|Experiment|Cleanup): ", s); n = kind and re.search(r"\d+", kind[1])
+    if not kind and i not in (1, 2, 4, 5): bad.append(f"commit {i} does not say which patch it belongs to: {s}")
+    if n and i not in major.get(int(n[0]), ()): bad.append(f"commit {i} is not listed under patch {n[0]}: {s}")
+    if not n and i not in named: bad.append(f"commit {i} is not in the log: {s}")
+print("\n".join(bad) if bad else f"PATCH_LOG.md covers {len(files)} changed files, {len(opts)} options and {len(stored)} commits, each equal to its file, in {len(major)} patches"); sys.exit(bool(bad))

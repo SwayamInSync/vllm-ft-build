@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:59 +0530
+Subject: [PATCH 40/55] Patch 1: Count in-process engines when choosing the
+ picture cache
+
+---
+ tests/v1/engine/test_ft_inproc.py | 18 ++++++++++++++++++
+ vllm/multimodal/registry.py       | 13 ++++++++++---
+ 2 files changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
+index b6e1b40b7..dd8509b48 100644
+--- a/tests/v1/engine/test_ft_inproc.py
++++ b/tests/v1/engine/test_ft_inproc.py
+@@ -13,6 +13,7 @@ import pytest
+ 
+ from vllm import ft_config
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.sampling_params import SamplingParams
+ from vllm.utils.hashing import sha256
+ from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+@@ -370,3 +371,20 @@ def test_no_change_when_disabled_or_gil_on(ft_env, monkeypatch):
+ def test_speculation_keeps_the_model_on_the_step_thread(ft_env):
+     ft_config.configure_serving(serve_args(speculative_config={"method": "ngram"}))
+     assert ft_env()["MODEL_THREAD"] == "0"
++
++
++@pytest.mark.parametrize("engines,cache", [(1, "lru"), (2, "processor_only")])
++def test_image_cache_mode_counts_inproc_engines(monkeypatch, engines, cache):
++    monkeypatch.setenv("VLLM_FT_INPROC_ENGINES", str(engines))
++    monkeypatch.setattr(
++        MULTIMODAL_REGISTRY, "supports_multimodal_inputs", lambda config: True
++    )
++    mm = SimpleNamespace(mm_processor_cache_gb=4, mm_processor_cache_type="lru")
++    parallel = SimpleNamespace(
++        _api_process_count=1, data_parallel_size=1, data_parallel_external_lb=False
++    )
++    config = SimpleNamespace(
++        model_config=SimpleNamespace(get_multimodal_config=lambda: mm),
++        parallel_config=parallel,
++    )
++    assert MULTIMODAL_REGISTRY._get_cache_type(config) == cache
+diff --git a/vllm/multimodal/registry.py b/vllm/multimodal/registry.py
+index 6fdae4708..6c18f07c0 100644
+--- a/vllm/multimodal/registry.py
++++ b/vllm/multimodal/registry.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import os
+ import threading
+ from collections import defaultdict
+ from collections.abc import Mapping
+@@ -279,10 +280,16 @@ class MultiModalRegistry:
+             return None
+ 
+         # Check if IPC caching is supported.
++        # In-process engines are not counted in data_parallel_size.
+         parallel_config = vllm_config.parallel_config
+-        is_ipc_supported = parallel_config._api_process_count == 1 and (
+-            parallel_config.data_parallel_size == 1
+-            or parallel_config.data_parallel_external_lb
++        num_inproc_engines = int(os.environ.get("VLLM_FT_INPROC_ENGINES") or 1)
++        is_ipc_supported = (
++            parallel_config._api_process_count == 1
++            and num_inproc_engines == 1
++            and (
++                parallel_config.data_parallel_size == 1
++                or parallel_config.data_parallel_external_lb
++            )
+         )
+ 
+         if not is_ipc_supported:

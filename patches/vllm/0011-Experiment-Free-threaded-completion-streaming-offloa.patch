@@ -1,0 +1,281 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 20 Jul 2026 19:56:03 +0530
+Subject: [PATCH 11/55] Experiment: Free-threaded completion streaming: offload
+ the whole per-chunk render (gated)
+
+Extend VLLM_FT_SERIALIZE_SHARDS so that, when set, the streaming completion path
+offloads the entire per-chunk response-building unit to the FT serialization
+pool rather than only the final model_dump_json. The unit -- building the
+logprobs payload, constructing the pydantic response model (which runs the
+__log_extra_fields__ wrap validator), and serializing it -- is factored into a
+new pure method _render_completion_chunk_json(...) of immutable inputs. Frontend
+profiling showed the logprobs build (_create_completion_logprobs) dominates the
+event-loop CPU with logprobs requested (~3.4x the raw serialize cost) and was
+still running inline, so offloading only the dump left the largest half on the
+loop. The per-request text-offset and token counters are snapshotted on the loop
+thread at the exact points the serial path reads them (offset before the delta,
+token count after), keeping counter order strict while handing only scalars to
+the render. Default path (flag unset) calls the method inline with unchanged
+behaviour and byte-identical output.
+
+Adds ft_serialize.run_in_pool(fn, *args, **kwargs) as the generic offload
+primitive alongside the existing dump_json.
+---
+ vllm/entrypoints/openai/completion/serving.py | 171 +++++++++++++-----
+ vllm/entrypoints/openai/ft_serialize.py       |  24 ++-
+ 2 files changed, 146 insertions(+), 49 deletions(-)
+
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+index 3096fbbbb..b8b8277f8 100644
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -2,6 +2,7 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import asyncio
++import functools
+ import io
+ import time
+ from collections.abc import AsyncGenerator, AsyncIterator
+@@ -377,17 +378,15 @@ class OpenAIServingCompletion(OpenAIServing):
+ 
+                     if request.logprobs is not None:
+                         assert out_logprobs is not None, "Did not output logprobs"
+-                        logprobs = self._create_completion_logprobs(
+-                            token_ids=delta_token_ids,
+-                            top_logprobs=out_logprobs,
+-                            num_output_top_logprobs=request.logprobs,
+-                            tokenizer=tokenizer,
+-                            initial_text_offset=previous_text_lens[i],
+-                            return_as_token_id=request.return_tokens_as_token_ids,
+-                        )
+-                    else:
+-                        logprobs = None
+ 
++                    # Snapshot the per-request counters at the exact points the
++                    # serial path reads them: the logprobs build needs the text
++                    # offset *before* this delta is added, while the usage chunk
++                    # needs the token count *after*. We capture both on the loop
++                    # thread (keeping the counter updates strictly ordered) and
++                    # hand only immutable values to the render step, so the whole
++                    # build can run off-loop without touching shared state.
++                    initial_text_offset = previous_text_lens[i]
+                     previous_text_lens[i] += len(output.text)
+                     previous_num_tokens[i] += len(output.token_ids)
+                     finish_reason = output.finish_reason
+@@ -395,50 +394,51 @@ class OpenAIServingCompletion(OpenAIServing):
+ 
+                     self._raise_if_error(finish_reason, request_id)
+ 
+-                    chunk = CompletionStreamResponse(
+-                        id=request_id,
+-                        object="text_completion",
+-                        created=created_time,
+-                        model=model_name,
+-                        choices=[
+-                            CompletionResponseStreamChoice(
+-                                index=i,
+-                                text=delta_text,
+-                                logprobs=logprobs,
+-                                finish_reason=finish_reason,
+-                                stop_reason=stop_reason,
+-                                prompt_token_ids=prompt_token_ids_to_return,
+-                                token_ids=(
+-                                    as_list(output.token_ids)
+-                                    if request.return_token_ids
+-                                    else None
+-                                ),
+-                            )
+-                        ],
+-                    )
+-                    # Stamp on terminal chunk only when no trailing usage chunk
+-                    # will follow (that one is the true final message).
+-                    if (
++                    stamp_fingerprint = (
+                         not include_usage
+                         and self.system_fingerprint is not None
+                         and finish_reason is not None
+-                    ):
+-                        chunk.system_fingerprint = self.system_fingerprint
+-                    if include_continuous_usage:
+-                        prompt_tokens = num_prompt_tokens[prompt_idx]
+-                        completion_tokens = previous_num_tokens[i]
+-                        chunk.usage = UsageInfo(
+-                            prompt_tokens=prompt_tokens,
+-                            completion_tokens=completion_tokens,
+-                            total_tokens=prompt_tokens + completion_tokens,
+-                        )
++                    )
++                    usage_tokens = (
++                        (num_prompt_tokens[prompt_idx], previous_num_tokens[i])
++                        if include_continuous_usage
++                        else None
++                    )
++                    ret_token_ids = (
++                        as_list(output.token_ids)
++                        if request.return_token_ids
++                        else None
++                    )
+ 
++                    # Build logprobs + construct the pydantic chunk + serialize
++                    # as ONE unit. When VLLM_FT_SERIALIZE_SHARDS is set this whole
++                    # unit is offloaded to the FT pool so concurrent streams build
++                    # in parallel under free-threading; otherwise it runs inline
++                    # exactly as before (same thread, same order).
++                    render = functools.partial(
++                        self._render_completion_chunk_json,
++                        request_id=request_id,
++                        created_time=created_time,
++                        model_name=model_name,
++                        index=i,
++                        delta_text=delta_text,
++                        delta_token_ids=delta_token_ids,
++                        out_logprobs=out_logprobs,
++                        num_output_top_logprobs=request.logprobs,
++                        tokenizer=tokenizer,
++                        initial_text_offset=initial_text_offset,
++                        return_as_token_id=request.return_tokens_as_token_ids,
++                        finish_reason=finish_reason,
++                        stop_reason=stop_reason,
++                        prompt_token_ids_to_return=prompt_token_ids_to_return,
++                        ret_token_ids=ret_token_ids,
++                        stamp_fingerprint=stamp_fingerprint,
++                        usage_tokens=usage_tokens,
++                    )
+                     if ft_serialize.OFFLOAD:
+-                        response_json = await ft_serialize.dump_json(
+-                            chunk, exclude_unset=True
+-                        )
++                        response_json = await ft_serialize.run_in_pool(render)
+                     else:
+-                        response_json = chunk.model_dump_json(exclude_unset=True)
++                        response_json = render()
+                     yield f"data: {response_json}\n\n"
+ 
+             total_prompt_tokens = sum(num_prompt_tokens)
+@@ -608,6 +608,81 @@ class OpenAIServingCompletion(OpenAIServing):
+             kv_transfer_params=kv_transfer_params,
+         )
+ 
++    def _render_completion_chunk_json(
++        self,
++        *,
++        request_id: str,
++        created_time: int,
++        model_name: str,
++        index: int,
++        delta_text: str,
++        delta_token_ids: GenericSequence[int],
++        out_logprobs: GenericSequence[dict[int, Logprob] | None] | None,
++        num_output_top_logprobs: int | None,
++        tokenizer: TokenizerLike | None,
++        initial_text_offset: int,
++        return_as_token_id: bool | None,
++        finish_reason: str | None,
++        stop_reason: int | str | None,
++        prompt_token_ids_to_return: list[int] | None,
++        ret_token_ids: list[int] | None,
++        stamp_fingerprint: bool,
++        usage_tokens: tuple[int, int] | None,
++    ) -> str:
++        """Build + serialize one streaming completion chunk, returning the SSE
++        JSON payload string.
++
++        This bundles the three per-token frontend steps -- the logprobs payload
++        build (the dominant cost with ``logprobs`` requested), the pydantic
++        response-model construction (which runs the ``__log_extra_fields__``
++        validator), and ``model_dump_json`` -- into a single pure function of
++        immutable inputs. The serial path calls it inline (unchanged behaviour);
++        the free-threaded path offloads it whole to a worker thread so concurrent
++        streams do this work in parallel instead of serially on the event loop.
++        """
++        if num_output_top_logprobs is not None:
++            assert out_logprobs is not None, "Did not output logprobs"
++            logprobs = self._create_completion_logprobs(
++                token_ids=delta_token_ids,
++                top_logprobs=out_logprobs,
++                num_output_top_logprobs=num_output_top_logprobs,
++                tokenizer=tokenizer,
++                initial_text_offset=initial_text_offset,
++                return_as_token_id=return_as_token_id,
++            )
++        else:
++            logprobs = None
++
++        chunk = CompletionStreamResponse(
++            id=request_id,
++            object="text_completion",
++            created=created_time,
++            model=model_name,
++            choices=[
++                CompletionResponseStreamChoice(
++                    index=index,
++                    text=delta_text,
++                    logprobs=logprobs,
++                    finish_reason=finish_reason,
++                    stop_reason=stop_reason,
++                    prompt_token_ids=prompt_token_ids_to_return,
++                    token_ids=ret_token_ids,
++                )
++            ],
++        )
++        # Stamp on terminal chunk only when no trailing usage chunk
++        # will follow (that one is the true final message).
++        if stamp_fingerprint:
++            chunk.system_fingerprint = self.system_fingerprint
++        if usage_tokens is not None:
++            prompt_tokens, completion_tokens = usage_tokens
++            chunk.usage = UsageInfo(
++                prompt_tokens=prompt_tokens,
++                completion_tokens=completion_tokens,
++                total_tokens=prompt_tokens + completion_tokens,
++            )
++        return chunk.model_dump_json(exclude_unset=True)
++
+     def _create_completion_logprobs(
+         self,
+         token_ids: GenericSequence[int],
+diff --git a/vllm/entrypoints/openai/ft_serialize.py b/vllm/entrypoints/openai/ft_serialize.py
+index 4a11167bd..d3819bf52 100644
+--- a/vllm/entrypoints/openai/ft_serialize.py
++++ b/vllm/entrypoints/openai/ft_serialize.py
+@@ -22,11 +22,14 @@ import asyncio
+ import functools
+ import os
+ import threading
++from collections.abc import Callable
+ from concurrent.futures import ThreadPoolExecutor
+-from typing import Any
++from typing import Any, TypeVar
+ 
+ _SHARDS = int(os.environ.get("VLLM_FT_SERIALIZE_SHARDS", "0") or "0")
+ 
++_T = TypeVar("_T")
++
+ #: True when serialization offload is enabled. Call sites branch on this so the
+ #: default path calls ``model_dump_json`` directly (no coroutine, no executor).
+ OFFLOAD: bool = _SHARDS > 0
+@@ -56,3 +59,22 @@ async def dump_json(obj: Any, **kwargs: Any) -> str:
+     return await loop.run_in_executor(
+         _get_pool(), functools.partial(obj.model_dump_json, **kwargs)
+     )
++
++
++async def run_in_pool(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
++    """Run ``fn(*args, **kwargs)`` on the shared FT serialization pool.
++
++    Generalises :func:`dump_json`: instead of offloading only the final
++    ``model_dump_json`` call, the caller can offload the *entire* per-chunk
++    response-building unit -- building the logprobs payload, constructing the
++    pydantic response model (which runs the ``__log_extra_fields__`` validator),
++    and serializing it -- as one hop. That moves the dominant per-token frontend
++    CPU work (the logprobs build, ~3.4x the raw serialize cost with logprobs)
++    off the single event-loop thread so concurrent streams build in parallel
++    under free-threading. Only called when :data:`OFFLOAD` is True; the default
++    path invokes ``fn`` directly with no coroutine or executor hop.
++    """
++    loop = asyncio.get_running_loop()
++    if args or kwargs:
++        fn = functools.partial(fn, *args, **kwargs)
++    return await loop.run_in_executor(_get_pool(), fn)

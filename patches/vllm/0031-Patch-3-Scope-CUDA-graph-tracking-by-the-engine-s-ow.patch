@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:58 +0530
+Subject: [PATCH 31/55] Patch 3: Scope CUDA graph tracking by the engine's own
+ device
+
+---
+ vllm/v1/worker/gpu_model_runner.py | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index d90afe6c5..f90f2b0fa 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -6313,11 +6313,13 @@ class GPUModelRunner(
+         # (each pinned to its own cuda:i) in ONE process. CUDA-graph capture
+         # bookkeeping (_all_instances / clear_all_graphs) is process-global and
+         # single-engine-assumed, so building engine i would clear the graphs
+-        # engine <i already captured. Scope the bookkeeping to THIS engine's
+-        # device. Gated; default None keeps stock process-wide behavior.
++        # engine <i already captured. Such engines have an indexed device in
++        # their config; scope the bookkeeping to it. Stock configs carry no
++        # index and keep the process-wide behavior.
++        config_device = self.vllm_config.device_config.device
+         _ft_cg_dev = (
+-            self.device
+-            if os.environ.get("VLLM_FT_PERDEVICE_CUDAGRAPH") == "1"
++            config_device
++            if config_device is not None and config_device.index is not None
+             else None
+         )
+ 

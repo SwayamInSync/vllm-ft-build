@@ -1,0 +1,700 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:29:36 +0530
+Subject: [PATCH 54/55] Patch 10: Prepare images once, with a processor that
+ all API servers share
+
+---
+ tests/v1/engine/test_ft_inproc.py       | 168 ++++++++++++++++++++++-
+ vllm/ft_config.py                       |   2 +
+ vllm/multimodal/cache.py                |   8 ++
+ vllm/multimodal/ft_shared.py            | 173 ++++++++++++++++++++++++
+ vllm/multimodal/processing/processor.py |  18 ++-
+ vllm/renderers/base.py                  |  70 +++++++---
+ vllm/renderers/ft_encode_pool.py        |  12 +-
+ vllm/utils/ft_threads.py                |  20 +++
+ 8 files changed, 434 insertions(+), 37 deletions(-)
+ create mode 100644 vllm/multimodal/ft_shared.py
+ create mode 100644 vllm/utils/ft_threads.py
+
+diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
+index 5c80d32b0..e40b7ddd8 100644
+--- a/tests/v1/engine/test_ft_inproc.py
++++ b/tests/v1/engine/test_ft_inproc.py
+@@ -32,7 +32,9 @@ from vllm.device_allocator import cumem
+ from vllm.entrypoints.openai.api_server import create_server_socket
+ from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
+ from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
+-from vllm.multimodal import MULTIMODAL_REGISTRY
++from vllm.multimodal import MULTIMODAL_REGISTRY, ft_shared
++from vllm.multimodal.inputs import MultiModalFieldConfig
++from vllm.multimodal.processing import BaseMultiModalProcessor, TimingContext
+ from vllm.renderers import ft_encode_pool
+ from vllm.renderers.base import BaseRenderer
+ from vllm.renderers.hf import HfRenderer
+@@ -1362,10 +1364,172 @@ def test_api_servers_share_the_tokenizer_copies_of_the_pool(
+ @pytest.mark.parametrize(
+     "cpus, api_threads, expected", [(4, 1, 1), (4, 2, 2), (32, 2, 8), (88, 8, 16)]
+ )
+-def test_tokenizing_threads_follow_the_cpus(
++def test_defaults_of_the_shared_threads(
+     ft_env, monkeypatch, cpus, api_threads, expected
+ ):
+     monkeypatch.setenv("VLLM_FT_ENCODE_THREADS", "")
+     monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(cpus)))
++    monkeypatch.setenv("VLLM_FT_MM_THREADS", "")
+     ft_config.configure_serving(serve_args(api_server_count=api_threads))
+     assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(expected)
++    assert os.environ["VLLM_FT_MM_THREADS"] == str(api_threads)
++
++
++GIB = 1 << 30
++
++
++class ValueProcessor(BaseMultiModalProcessor):
++    """Images are numbers; preparing number n gives a tensor of four n's."""
++
++    def __init__(self, cache, while_preparing=lambda items: None):
++        self.cache = cache
++        self.while_preparing = while_preparing
++        self.info = SimpleNamespace(
++            model_id="m", parse_mm_data=lambda data, validate: data
++        )
++
++    def _get_hf_mm_data(self, mm_items):
++        return {}, {}
++
++    def _apply_hf_processor_main(self, prompt, mm_items, **kwargs):
++        self.while_preparing(mm_items["image"])
++        rows = [torch.full((4,), float(n)) for n in mm_items["image"]]
++        return [], {"pixels": torch.stack(rows)} if rows else {}, True
++
++    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
++        return {"pixels": MultiModalFieldConfig.batched("image")}
++
++    def _get_prompt_updates(self, *args):
++        raise NotImplementedError
++
++    def _get_mm_prompt_updates(self, mm_items, hf_processor_mm_kwargs, mm_kwargs):
++        return {"image": [[] for _ in mm_items["image"]]}
++
++    def prepare(self, *numbers):
++        inputs = SimpleNamespace(
++            prompt="",
++            mm_data_items={"image": list(numbers)},
++            hf_processor_mm_kwargs={},
++            tokenization_kwargs={},
++            get_mm_hashes=lambda model_id: {"image": [f"h{n}" for n in numbers]},
++        )
++        timing = TimingContext(enabled=False)
++        _, info, _ = self._cached_apply_hf_processor(inputs, timing)
++        return [int(x["pixels"].data[0]) for x in info.kwargs["image"]]
++
++
++def image_config(items, model="m"):
++    """A model whose cache has room for so many prepared images, of 16 bytes."""
++    mm_config = SimpleNamespace(mm_processor_cache_gb=(16 * items + 8) / GIB)
++    names = "revision tokenizer tokenizer_revision tokenizer_mode trust_remote_code"
++    return SimpleNamespace(
++        model=model,
++        **dict.fromkeys(names.split()),
++        max_model_len=100,
++        dtype=torch.float16,
++        hf_overrides={},
++        get_multimodal_config=lambda: mm_config,
++    )
++
++
++def test_an_image_evicted_while_another_is_prepared_is_still_used():
++    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
++    ValueProcessor(cache).prepare(1)
++
++    def other_request(items):
++        ValueProcessor(cache).prepare(7, 8)
++        assert not cache.is_cached_item("h1")
++
++    assert ValueProcessor(cache, other_request).prepare(1, 2) == [1, 2]
++
++
++def test_an_image_is_not_evicted_between_finding_and_taking_it(monkeypatch):
++    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
++    ValueProcessor(cache).prepare(1)
++    is_cached = cache.is_cached
++    other = threading.Thread(target=ValueProcessor(cache).prepare, args=(7, 8))
++
++    def other_request_comes(hashes):
++        found = is_cached(hashes)
++        monkeypatch.setattr(cache, "is_cached", is_cached)
++        other.start()
++        other.join(0.3)
++        return found
++
++    monkeypatch.setattr(cache, "is_cached", other_request_comes)
++    assert ValueProcessor(cache).prepare(1, 2) == [1, 2]
++    other.join()
++
++
++def test_many_threads_use_one_small_image_cache():
++    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=3))
++    processor = ValueProcessor(cache, lambda items: time.sleep(0))
++
++    def run(seed):
++        rng = np.random.default_rng(seed)
++        requests = [rng.choice(9, 2, replace=False).tolist() for _ in range(400)]
++        return [(x, y) for x in requests if (y := processor.prepare(*x)) != x]
++
++    with ThreadPoolExecutor(8) as threads:
++        wrong = [x for result in threads.map(run, range(8)) for x in result]
++    assert not wrong
++    assert len(cache._cache) <= 3
++    assert set(cache._cache.order) == set(cache._cache.cache)
++    assert cache.make_stats().total == 8 * 400 * 2
++
++
++def test_an_image_larger_than_the_cache_does_not_block_the_next_ones(monkeypatch):
++    cache = ft_shared.ThreadSafeProcessorCache(image_config(items=2))
++    processor = ValueProcessor(cache)
++    with monkeypatch.context() as patch, pytest.raises(ValueError, match="too large"):
++        patch.setattr(cache._cache, "getsizeof", lambda value: 1000)
++        processor.prepare(1)
++    with ThreadPoolExecutor(1) as thread:
++        later = thread.submit(lambda: [processor.prepare(n) for n in range(2, 7)])
++        try:
++            assert later.result(timeout=10) == [[2], [3], [4], [5], [6]]
++        finally:
++            cache._cache._LRUCache__order.pop("h1", None)  # ends an endless eviction
++
++
++@pytest.mark.parametrize("shared", [True, False])
++def test_a_shared_processor_is_warmed_up_once(monkeypatch, shared):
++    monkeypatch.setenv("VLLM_FT_INPROC", "1")
++    monkeypatch.setenv("VLLM_FT_MM_THREADS", "0")
++    warmed = []
++    monkeypatch.setattr(
++        BaseRenderer, "_warmup_mm_processor", lambda _, x, log_prefix: warmed.append(x)
++    )
++    monkeypatch.setattr(BaseRenderer, "__abstractmethods__", frozenset())
++    processors = [ValueProcessor(None) for _ in range(1 if shared else 3)]
++    for i in range(3):
++        renderer = object.__new__(BaseRenderer)
++        renderer.mm_processor = processors[i % len(processors)]
++        renderer._readonly_mm_processor = renderer._mm_cache_stats = None
++        renderer.render_chat = lambda *args: None
++        renderer.warmup(None)
++    assert warmed == processors
++
++
++def test_api_servers_share_one_image_processor(monkeypatch):
++    monkeypatch.setattr(ft_shared, "_executor", None)
++    monkeypatch.setattr(ft_shared, "_processors", {})
++    monkeypatch.setenv("VLLM_FT_API_THREADS", "4")
++    monkeypatch.setenv("VLLM_FT_MM_THREADS", "2")
++    monkeypatch.setenv("VLLM_FT_INPROC", "0")
++    assert ft_shared.get_mm_executor() is None
++    monkeypatch.setenv("VLLM_FT_INPROC", "1")
++    threads = ft_shared.get_mm_executor()
++    assert threads is ft_shared.get_mm_executor()
++
++    def share(config):
++        return ft_shared.share_processor(
++            config, word_tokenizer(), lambda _, cache: ValueProcessor(cache)
++        )
++
++    first, second = share(image_config(3)), share(image_config(3))
++    # Equal settings of another API server; the config objects differ.
++    assert first is second
++    assert share(image_config(3, model="other")) is not first
++    one = image_config(3).get_multimodal_config().mm_processor_cache_gb * GIB
++    assert first.cache._cache.capacity == 4 * one
+diff --git a/vllm/ft_config.py b/vllm/ft_config.py
+index 411b75580..20420ab61 100644
+--- a/vllm/ft_config.py
++++ b/vllm/ft_config.py
+@@ -96,6 +96,8 @@ def configure_serving(args: argparse.Namespace) -> None:
+         "VLLM_FT_THREADED_OUTPUT": "1" if threaded_output else "0",
+         "VLLM_FT_OUTPUT_THREADS": str(output_threads),
+         "VLLM_FT_ENCODE_THREADS": str(encode_threads),
++        # As many as without sharing. More only sent larger groups to a busy GPU.
++        "VLLM_FT_MM_THREADS": str(api_threads),
+         "VLLM_FT_TOKENIZER_THREADLOCAL": "1",
+         "VLLM_FT_IMMORTALIZE": "1",
+         "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
+diff --git a/vllm/multimodal/cache.py b/vllm/multimodal/cache.py
+index 833b405ff..9ddbe7796 100644
+--- a/vllm/multimodal/cache.py
++++ b/vllm/multimodal/cache.py
+@@ -4,6 +4,7 @@ import operator
+ import sys
+ from abc import ABC, abstractmethod
+ from collections.abc import Mapping, Sequence
++from contextlib import AbstractContextManager, nullcontext
+ from multiprocessing.synchronize import Lock as LockType
+ from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar, cast
+ 
+@@ -264,6 +265,13 @@ class BaseMultiModalProcessorCache(
+ ):
+     """The required interface for caches on P0."""
+ 
++    lock: AbstractContextManager = nullcontext()
++    """Held from finding an item in the cache until it is taken out."""
++
++    def peek_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
++        """The cached item, if other threads can evict it before it is used."""
++        return None
++
+     @abstractmethod
+     def is_cached_item(self, mm_hash: str) -> bool:
+         """
+diff --git a/vllm/multimodal/ft_shared.py b/vllm/multimodal/ft_shared.py
+new file mode 100644
+index 000000000..546790bc6
+--- /dev/null
++++ b/vllm/multimodal/ft_shared.py
+@@ -0,0 +1,173 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""One multi-modal processor for all API servers of a free-threaded process.
++
++API server processes each prepare their own inputs on one thread and keep them
++in a cache of their own. API servers that are threads share the cache, so an
++image is prepared once, and the threads, so it does not wait for one of them.
++"""
++
++import contextlib
++import copy
++import os
++import threading
++from collections.abc import Callable, Hashable
++from concurrent.futures import ThreadPoolExecutor
++from typing import TYPE_CHECKING
++from weakref import WeakSet
++
++from typing_extensions import override
++
++from vllm.tokenizers import TokenizerLike, maybe_make_thread_pool
++from vllm.tokenizers.hf import ThreadSafeHFTokenizerMixin
++from vllm.utils.cache import CacheInfo
++from vllm.utils.ft_threads import run_on_each_thread
++
++from .cache import (
++    MultiModalCache,
++    MultiModalProcessorCacheInItem,
++    MultiModalProcessorCacheItem,
++    MultiModalProcessorCacheOutItem,
++    MultiModalProcessorOnlyCache,
++)
++
++if TYPE_CHECKING:
++    from vllm.config import ModelConfig
++
++    from .processing import BaseMultiModalProcessor
++
++
++class ThreadSafeProcessorCache(MultiModalProcessorOnlyCache):
++    """A processor cache for several threads."""
++
++    def __init__(self, model_config: "ModelConfig", servers: int = 1) -> None:
++        self.lock = threading.RLock()
++        # As much as the caches of that many API server processes.
++        self._cache = MultiModalCache.get_lru_cache(
++            model_config.get_multimodal_config().mm_processor_cache_gb * servers,
++            MultiModalProcessorCacheItem,
++        )
++
++    @override
++    def is_cached_item(self, mm_hash: str) -> bool:
++        with self.lock:
++            return super().is_cached_item(mm_hash)
++
++    @override
++    def peek_item(self, mm_hash: str) -> MultiModalProcessorCacheInItem:
++        with self.lock:
++            if mm_hash not in self._cache:
++                return None
++            cached = self._cache.__getitem__(mm_hash, update_info=False)
++        return cached.item, cached.prompt_updates
++
++    @override
++    def get_and_update_item(
++        self,
++        mm_item: MultiModalProcessorCacheInItem,
++        mm_hash: str,
++    ) -> MultiModalProcessorCacheOutItem:
++        with self.lock:
++            return super().get_and_update_item(mm_item, mm_hash)
++
++    @override
++    def touch_sender_cache_item(self, mm_hash: str) -> None:
++        with self.lock:
++            # Touching a missing item leaves its key in the eviction order. If it
++            # is then too large to store, evicting that key never ends.
++            if mm_hash in self._cache:
++                super().touch_sender_cache_item(mm_hash)
++
++    @override
++    def clear_cache(self) -> None:
++        with self.lock:
++            super().clear_cache()
++
++    @override
++    def make_stats(self, *, delta: bool = False) -> CacheInfo:
++        with self.lock:
++            return super().make_stats(delta=delta)
++
++
++_lock = threading.Lock()
++_executor: ThreadPoolExecutor | None = None
++_processors: dict[Hashable, "BaseMultiModalProcessor"] = {}
++_tokenizers: dict[Hashable, TokenizerLike | None] = {}
++_warmed_up: "WeakSet[BaseMultiModalProcessor]" = WeakSet()
++
++
++def get_mm_executor() -> ThreadPoolExecutor | None:
++    """The threads that prepare inputs, or None to use each server's own."""
++    global _executor
++    threads = int(os.environ.get("VLLM_FT_MM_THREADS") or 0)
++    # An engine in another process mirrors the cache of its one API server.
++    if threads < 1 or os.environ.get("VLLM_FT_INPROC") != "1":
++        return None
++    with _lock:
++        if _executor is None:
++            _executor = ThreadPoolExecutor(threads, thread_name_prefix="ft-mm")
++        return _executor
++
++
++def share_processor(
++    model_config: "ModelConfig",
++    tokenizer: TokenizerLike | None,
++    create: Callable[
++        [TokenizerLike | None, ThreadSafeProcessorCache | None],
++        "BaseMultiModalProcessor",
++    ],
++    *,
++    readonly: bool = False,
++) -> "BaseMultiModalProcessor":
++    """Return the processor of all API servers that serve this model.
++
++    The read-only one has a cache of its own. Both have the same tokenizer, and
++    so the same Hugging Face processor, which takes seconds to load.
++    """
++    mm_config = model_config.get_multimodal_config()
++    key = (
++        model_config.model,
++        model_config.revision,
++        model_config.tokenizer,
++        model_config.tokenizer_revision,
++        model_config.tokenizer_mode,
++        model_config.trust_remote_code,
++        model_config.max_model_len,
++        str(model_config.dtype),
++        repr(model_config.hf_overrides),
++        repr(mm_config),
++    )
++    with _lock:
++        if (processor := _processors.get((key, readonly))) is None:
++            if key in _tokenizers:
++                tokenizer = _tokenizers[key]
++            else:
++                # The Hugging Face processor copies all copies it holds itself.
++                tokenizer = _tokenizers[key] = copy.copy(tokenizer)
++                maybe_make_thread_pool(tokenizer, copies=0)
++            cache = None
++            if mm_config.mm_processor_cache_gb > 0:
++                servers = int(os.environ.get("VLLM_FT_API_THREADS") or 1)
++                cache = ThreadSafeProcessorCache(model_config, servers)
++            processor = _processors[key, readonly] = create(tokenizer, cache)
++        return processor
++
++
++def needs_warmup(processor: "BaseMultiModalProcessor | None") -> bool:
++    """True for the first API server that asks about this processor."""
++    with _lock:
++        if processor is None or processor in _warmed_up:
++            return False
++        _warmed_up.add(processor)
++        return True
++
++
++def prepare_threads(processor: "BaseMultiModalProcessor") -> None:
++    """Copy the tokenizer for each thread now, not while the first image waits."""
++    if (executor := get_mm_executor()) is None:
++        return
++    # Some models have no Hugging Face processor.
++    with contextlib.suppress(Exception):
++        tokenizer = getattr(processor.info.get_hf_processor(), "tokenizer", None)
++        if isinstance(tokenizer, ThreadSafeHFTokenizerMixin):
++            run_on_each_thread(executor, lambda: tokenizer(""))
+diff --git a/vllm/multimodal/processing/processor.py b/vllm/multimodal/processing/processor.py
+index 7b24cd3fc..797f7993c 100644
+--- a/vllm/multimodal/processing/processor.py
++++ b/vllm/multimodal/processing/processor.py
+@@ -51,11 +51,15 @@ from .inputs import ProcessorInputs
+ if TYPE_CHECKING:
+     from transformers.feature_extraction_utils import BatchFeature
+ 
+-    from ..cache import BaseMultiModalProcessorCache
++    from ..cache import (
++        BaseMultiModalProcessorCache,
++        MultiModalProcessorCacheInItem,
++    )
+ else:
+     BatchFeature = object
+ 
+     BaseMultiModalProcessorCache = object
++    MultiModalProcessorCacheInItem = object
+ 
+ logger = init_logger(__name__)
+ 
+@@ -1351,6 +1355,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
+         mm_is_cached: MultiModalIsCached,
+         mm_missing_kwargs: MultiModalKwargsItems,
+         mm_missing_prompt_updates: MultiModalPromptUpdates,
++        mm_held_items: Mapping[str, MultiModalProcessorCacheInItem],
+     ) -> tuple[MultiModalKwargsOptionalItems, MultiModalPromptUpdates]:
+         # Need to touch all mm hashes before update to avoid hash in updated
+         # list evict during update
+@@ -1378,7 +1383,8 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
+ 
+                     item = missing_kwargs_item, missing_updates_item
+                 else:
+-                    item = None
++                    # Stored again if another thread has evicted it since.
++                    item = mm_held_items[item_hash]
+ 
+                 kwargs, updates = cache.get_and_update_item(item, item_hash)
+ 
+@@ -1456,12 +1462,17 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
+         with timing_ctx.record("get_mm_hashes"):
+             mm_hashes = inputs.get_mm_hashes(self.info.model_id)
+ 
+-        with timing_ctx.record("get_cache_missing_items"):
++        with timing_ctx.record("get_cache_missing_items"), cache.lock:
+             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(
+                 cache=cache,
+                 mm_data_items=inputs.mm_data_items,
+                 mm_hashes=mm_hashes,
+             )
++            mm_held_items = {
++                item_hash: cache.peek_item(item_hash)
++                for hashes in mm_hashes.values()
++                for item_hash in hashes
++            }
+ 
+         # NOTE: `prompt` does not correspond to `mm_missing_data_items`,
+         # so we can't apply prompt updates until the new multimodal
+@@ -1499,6 +1510,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
+                 mm_is_cached=mm_is_cached,
+                 mm_missing_kwargs=mm_missing_kwargs,
+                 mm_missing_prompt_updates=mm_missing_prompt_updates,
++                mm_held_items=mm_held_items,
+             )
+ 
+         mm_info = MultiModalProcessingInfo(
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+index 173c28937..36fd94a72 100644
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -1,6 +1,7 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import asyncio
++import threading
+ import time
+ from abc import ABC, abstractmethod
+ from collections.abc import Mapping, Sequence
+@@ -29,6 +30,12 @@ from vllm.inputs import (
+ from vllm.logger import init_logger
+ from vllm.multimodal import MULTIMODAL_REGISTRY as mm_registry
+ from vllm.multimodal.cache import BaseMultiModalProcessorCache
++from vllm.multimodal.ft_shared import (
++    get_mm_executor,
++    needs_warmup,
++    prepare_threads,
++    share_processor,
++)
+ from vllm.multimodal.parse import (
+     MultiModalDataItems,
+     MultiModalUUIDItems,
+@@ -100,23 +107,34 @@ class BaseRenderer(ABC, Generic[_T]):
+         self.mm_processor: BaseMultiModalProcessor | None = None
+         self._readonly_mm_processor: BaseMultiModalProcessor | None = None
+         self._mm_cache_stats: MultiModalCacheStats | None = None
++        self._mm_cache_stats_lock = threading.Lock()
+         self._clear_mm_cache_async = make_async(
+             self.clear_mm_cache, executor=self._executor
+         )
++        # Threads of one process prepare inputs for each other's API servers.
++        shared_mm_executor = get_mm_executor()
+         self._process_multimodal_async = make_async(
+-            self._process_multimodal, executor=self._mm_executor
++            self._process_multimodal,
++            executor=shared_mm_executor or self._mm_executor,
+         )
+         if mm_registry.supports_multimodal_inputs(config.model_config):
+-            mm_processor_cache = mm_registry.processor_cache_from_config(config)
+ 
+-            with set_default_torch_num_threads():
+-                self.mm_processor = mm_registry.create_processor(
+-                    config.model_config,
+-                    tokenizer=self.tokenizer,
+-                    cache=mm_processor_cache,
++            def create_processor(tokenizer, cache):
++                with set_default_torch_num_threads():
++                    return mm_registry.create_processor(
++                        config.model_config, tokenizer=tokenizer, cache=cache
++                    )
++
++            if shared_mm_executor is not None:
++                self.mm_processor = share_processor(
++                    config.model_config, self.tokenizer, create_processor
++                )
++            else:
++                self.mm_processor = create_processor(
++                    self.tokenizer, mm_registry.processor_cache_from_config(config)
+                 )
+ 
+-            if mm_processor_cache:
++            if self.mm_processor.cache:
+                 self._mm_cache_stats = MultiModalCacheStats()
+ 
+             # A second processor with its own processor-only cache.
+@@ -124,11 +142,16 @@ class BaseRenderer(ABC, Generic[_T]):
+             # requests don't pollute the sender cache.
+             ro_cache = mm_registry.processor_only_cache_from_config(config)
+             if ro_cache is not None:
+-                with set_default_torch_num_threads():
+-                    self._readonly_mm_processor = mm_registry.create_processor(
++                if shared_mm_executor is not None:
++                    self._readonly_mm_processor = share_processor(
+                         config.model_config,
+-                        tokenizer=self.tokenizer,
+-                        cache=ro_cache,
++                        self.tokenizer,
++                        create_processor,
++                        readonly=True,
++                    )
++                else:
++                    self._readonly_mm_processor = create_processor(
++                        self.tokenizer, ro_cache
+                     )
+ 
+             # This is used to generate internal request ID for MM processing
+@@ -167,21 +190,23 @@ class BaseRenderer(ABC, Generic[_T]):
+         return self.mm_processor.cache
+ 
+     def stat_mm_cache(self) -> MultiModalCacheStats | None:
+-        mm_cache_stats = self._mm_cache_stats
+-        if mm_cache_stats is None:
+-            return None
++        with self._mm_cache_stats_lock:
++            mm_cache_stats = self._mm_cache_stats
++            if mm_cache_stats is None:
++                return None
+ 
+-        self._mm_cache_stats = MultiModalCacheStats()
++            self._mm_cache_stats = MultiModalCacheStats()
+ 
+         return mm_cache_stats
+ 
+     def update_mm_cache_stats(self) -> None:
+         mm_processor_cache = self.mm_processor_cache
+-        mm_cache_stats = self._mm_cache_stats
+ 
+-        if mm_processor_cache and mm_cache_stats:
+-            delta = mm_processor_cache.make_stats(delta=True)
+-            mm_cache_stats.record(delta.total, delta.hits)
++        with self._mm_cache_stats_lock:
++            mm_cache_stats = self._mm_cache_stats
++            if mm_processor_cache and mm_cache_stats:
++                delta = mm_processor_cache.make_stats(delta=True)
++                mm_cache_stats.record(delta.total, delta.hits)
+ 
+     def clear_mm_cache(self) -> None:
+         mm_processor_cache = self.mm_processor_cache
+@@ -247,19 +272,20 @@ class BaseRenderer(ABC, Generic[_T]):
+         except Exception:
+             logger.warning("Chat template warmup failed", exc_info=True)
+ 
+-        if self.mm_processor:
++        if needs_warmup(self.mm_processor):
+             try:
+                 logger.debug("Warming up multi-modal processing...")
+                 self._warmup_mm_processor(
+                     self.mm_processor,
+                     log_prefix="Multi-modal",
+                 )
++                prepare_threads(self.mm_processor)
+             except Exception:
+                 logger.warning("Multi-modal warmup failed")
+             finally:
+                 self.clear_mm_cache()
+ 
+-        if self._readonly_mm_processor is not None:
++        if needs_warmup(self._readonly_mm_processor):
+             try:
+                 logger.debug("Warming up readonly multi-modal processing...")
+                 self._warmup_mm_processor(
+diff --git a/vllm/renderers/ft_encode_pool.py b/vllm/renderers/ft_encode_pool.py
+index 40ce24d5b..77874391d 100644
+--- a/vllm/renderers/ft_encode_pool.py
++++ b/vllm/renderers/ft_encode_pool.py
+@@ -15,11 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
+ from typing import Any
+ 
+ from vllm.tokenizers import TokenizerLike
++from vllm.utils.ft_threads import run_on_each_thread
+ 
+ 
+ class EncodePool:
+     def __init__(self, threads: int) -> None:
+-        self.threads = threads
+         self._pool = ThreadPoolExecutor(threads, thread_name_prefix="ft-encode")
+         self._tokenizers: dict[Hashable, TokenizerLike] = {}
+         self._lock = threading.Lock()
+@@ -29,19 +29,11 @@ class EncodePool:
+ 
+         Each thread keeps a copy of it, so one per API server would multiply them.
+         """
+-        # The lock keeps two sets of waiting jobs from holding threads in turn.
+         with self._lock:
+             if (shared := self._tokenizers.get(key)) is not None:
+                 return shared
+             self._tokenizers[key] = tokenizer
+-            barrier = threading.Barrier(self.threads)
+-
+-            def copy_tokenizer() -> None:
+-                barrier.wait()
+-                tokenizer("")
+-
+-            for _ in range(self.threads):
+-                self._pool.submit(copy_tokenizer)
++            run_on_each_thread(self._pool, lambda: tokenizer(""))
+         return tokenizer
+ 
+     async def encode(
+diff --git a/vllm/utils/ft_threads.py b/vllm/utils/ft_threads.py
+new file mode 100644
+index 000000000..ae3c369a9
+--- /dev/null
++++ b/vllm/utils/ft_threads.py
+@@ -0,0 +1,20 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import threading
++from collections.abc import Callable
++from concurrent.futures import ThreadPoolExecutor
++
++
++def run_on_each_thread(pool: ThreadPoolExecutor, fn: Callable[[], object]) -> None:
++    """Start ``fn`` once on every thread of the pool.
++
++    Only one caller at a time: two sets of jobs would hold threads in turn.
++    """
++    barrier = threading.Barrier(pool._max_workers)
++
++    def run() -> None:
++        barrier.wait()
++        fn()
++
++    for _ in range(pool._max_workers):
++        pool.submit(run)

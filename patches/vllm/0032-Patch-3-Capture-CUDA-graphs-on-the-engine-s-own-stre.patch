@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 09:54:58 +0530
+Subject: [PATCH 32/55] Patch 3: Capture CUDA graphs on the engine's own stream
+
+---
+ vllm/v1/worker/gpu/cudagraph_utils.py | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index c7a7ffe44..90350b672 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -22,6 +22,7 @@ from vllm.logger import init_logger
+ from vllm.model_executor.offloader.base import get_offloader
+ from vllm.platforms import current_platform
+ from vllm.sequence import IntermediateTensors
++from vllm.utils.torch_utils import current_stream
+ from vllm.v1.kv_cache_interface import KVCacheConfig
+ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
+ from vllm.v1.worker.gpu.block_table import BlockTables
+@@ -241,7 +242,11 @@ class CudaGraphManager:
+                         # Sync offloader's copy stream before capture.
+                         # Ensure any pre-capture prefetches from offloader are complete.
+                         get_offloader().sync_prev_onload()
+-                        with torch.cuda.graph(graph, self.pool):
++                        # torch's default capture stream is per process and lives
++                        # on the first GPU that captured.
++                        with torch.cuda.graph(
++                            graph, self.pool, stream=current_stream()
++                        ):
+                             forward_fn(CUDAGraphMode.NONE)
+                             # Join offloader's copy stream after forward to avoid
+                             # unjoined stream error. The last layer's start_prefetch

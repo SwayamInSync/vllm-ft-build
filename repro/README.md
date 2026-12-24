@@ -9,7 +9,7 @@ vllm-ft is vLLM 0.22.1 changed to run on free-threaded Python: the API servers a
 | Packages | as `pip install vllm==0.22.1` gives them, pinned in [`packages.txt`](packages.txt) | the same versions, except tokenizers 0.23.1 (stock's 0.22.2 is not thread-safe) |
 | Installed as | a package | a package |
 
-What each of the 55 commits does: [`profiling/PATCH_LOG.md`](../profiling/PATCH_LOG.md). The same commits are kept as files in [`patches/vllm`](../patches/vllm).
+The 55 commits belong to ten patches, each one major change: [`profiling/PATCH_LOG.md`](../profiling/PATCH_LOG.md). The same commits are kept as files in [`patches/vllm`](../patches/vllm).
 
 ## 1. What you need
 
@@ -81,9 +81,9 @@ The normal vLLM options apply. `--data-parallel-size` sets the number of GPUs an
 ./repro/build_ft.sh --dev
 ```
 
-This installs the fork from `env/ft/vllm`, so that Python changes take effect at once. One commit is one patch. After a commit:
+This installs the fork from `env/ft/vllm`, so that Python changes take effect at once. A patch is one major change and can take several commits, so start the commit's title with the patch it belongs to (`Patch 9: ...`). After a commit:
 
-1. Run `patches/make_patches.sh`. It writes the patch files again and checks that they rebuild the fork.
+1. Run `patches/make_patches.sh`. It writes the files again and checks that they rebuild the fork.
 2. Describe the change in `profiling/PATCH_LOG.md` and run `python3 profiling/patch_log_check.py`.
 3. Compare the speed of the builds before and after with `profiling/checks/speed.py`.
 4. Push the fork's branch, then put its new commit into `FORK_COMMIT` in `repro/build_ft.sh`.
