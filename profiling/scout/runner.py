@@ -77,6 +77,16 @@ BLOCKS |= {  # requests with many prompts, and the users beside them: where garb
         "64 prompts per request, 32 > 1, c16": cell(0, 32, 1, 16, 64) | dict(window=200), "8 prompts per request, 512 > 64, c16": cell(0, 512, 64, 16, 8, range=V) | dict(window=40),
         "vllm bench: 1K > 256, c64": bench(0, 1024, 256, 64, 1200, warm=64)}, 60, 3),
 }
+BLOCKS |= {  # steps too large for a recorded graph, where the model call was slow with two engines in one process, and loads that must not change
+    "N1": (["0.6B"], ["P4", "FT4"], {
+        "chats 512 > 256, c32, beside 8 batch requests": cell(0, 512, 256, 32, range=V) | dict(side=(8, 64, 32, 1), window=60),
+        "chats 512 > 256, c32": cell(0, 512, 256, 32, range=V) | dict(window=25), "chats 512 > 256, c256": cell(0, 512, 256, 256, range=V) | dict(window=30),
+        "64 prompts per request, 32 > 1, c8": cell(0, 32, 1, 8, 64) | dict(window=25), "32 > 1, c256": cell(0, 32, 1, 256) | dict(window=20),
+        "4K > 1, c32": cell(0, 4096, 1, 32) | dict(window=20)}, 60, 3),
+    "N7": (["7B-1M"], ["P4", "FT4"], {
+        "chats 512 > 256, c32, beside 8 batch requests": cell(0, 512, 256, 32, range=V) | dict(side=(8, 64, 32, 1), window=60),
+        "vllm bench: 1K > 256, c64": bench(0, 1024, 256, 64, 1200, warm=64), "32 > 1, c256": cell(0, 32, 1, 256) | dict(window=20)}, 60, 3),
+}
 ONE_GPU = ("V2", "L1", "L1bench")
 
 

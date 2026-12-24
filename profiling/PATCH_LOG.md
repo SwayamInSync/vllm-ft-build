@@ -2,25 +2,25 @@
 
 Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 December 2026 by reading every diff. **Update it in the same sitting as any code change**, then run `python3 patch_log_check.py`, which fails if a changed file, option or patch file is missing here.
 
-**In short:** eleven patches. On top come code for profiling, one experiment that is switched off, and patches to five dependencies. Eight more changes were tried and taken out on 23 December 2026.
+**In short:** twelve patches. On top come code for profiling, one experiment that is switched off, and patches to five dependencies. Eight more changes were tried and taken out on 23 December 2026.
 
 - **A patch is one major change.** It can take several commits: its first version, improvements and fixes.
 - **A commit's title names its patch,** for example "Patch 10: Prepare images on up to eight threads". The other titles start with "Profiling", "Experiment" (tried, now off or taken out) or "Cleanup". Four early commits by Amineh Dadsetan and Neil Schemenauer keep their own titles, the cleanup commits undo them.
 - **FT numbers** name single parts inside a patch. Until 24 December 2026 they were the titles of the commits, and older notes still use them. No new ones are given.
 
 - **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), in `env/ft/vllm` after `repro/build_ft.sh`.
-- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 56 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
+- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 58 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
 - **On GitHub** since 23 December 2026. How to build and test it: [`repro/README.md`](../repro/README.md).
 - **New work:** a new major change gets the next patch number. A fix or an improvement is a new commit with the number of the patch it belongs to. Then run `make_patches.sh` in `patches/`, which writes the files again from the commits.
 - `FT_BACKLOG.md`, `VLM_PLAN.md`, the H200 result folders and `patches/old/`, named below, are working notes that are not in this repository. The R and P numbers come from that backlog.
 - **Authors:** Amineh Dadsetan (FT-01, FT-02), Neil Schemenauer (FT-03, FT-04, FT-10 and ten of the Triton patches), SwayamInSync (the rest). Credit all three in the blog.
 - **Effects** come from the 2× RTX 2060 development machine unless they say H200. They show what one change does and are not benchmark results. Those from before 22 December were measured with `torch.compile` off on both sides.
 
-## The eleven patches
+## The twelve patches
 
 | Patch | Major change | In one line | Commits | Parts |
 |---|---|---|---|---|
-| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) | The port itself: one engine thread per GPU, several API threads, requests passed by reference, started with stock's command line. Two commits of fixes from the audit and the tests are here too | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52 | FT-05, FT-07, FT-08, FT-09, FT-15, FT-19, FT-33 to FT-46 |
+| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) | The port itself: one engine thread per GPU, several API threads, requests passed by reference, started with stock's command line. Two commits of fixes from the audit and the tests are here too | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57 | FT-05, FT-07, FT-08, FT-09, FT-15, FT-19, FT-33 to FT-46 |
 | 2 | [**Output threads**](#patch-2-output-threads) | Tokens become text and logprobs on threads of their own, each with its own tokenizer | 9, 12, 23, 33, 49, 50, first version in 6 | FT-06, FT-13, FT-14, FT-16, FT-27 |
 | 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | Compiled code and CUDA graphs are kept per GPU | 3, 8, 31, 32 | FT-10, FT-11, FT-12 |
 | 4 | [**Keep the GIL off**](#patch-4-keep-the-gil-off) | No module turns the GIL back on | 26, 27, 28 | FT-22, FT-23, FT-24 |
@@ -31,6 +31,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 | 9 | [**Shared tokenizing threads**](#patch-9-shared-tokenizing-threads) | Every prompt is its own job on one pool for all API threads | 53 | FT-47 |
 | 10 | [**Shared picture preparation**](#patch-10-shared-picture-preparation) | One picture processor and cache for all API threads, with up to eight threads | 54, 55 | FT-48, FT-49 |
 | 11 | [**No garbage from requests with several prompts**](#patch-11-no-garbage-from-requests-with-several-prompts) | The server no longer stands still for seconds while Python collects garbage | 56 | — |
+| 12 | [**Launch kernels without shared lookups**](#patch-12-launch-kernels-without-shared-lookups) | Two engines no longer wait for each other while they start GPU operations from Python | 58 | — |
 
 ## The path of one request, and which patch does what
 
@@ -83,6 +84,10 @@ The bugs in special setups, monitoring and administration, R25 to R33, plus what
 | FT-46 | Each output thread copies its tokenizer at start-up, not in the first large batch. Eight picture loading threads per API thread, as on stock. An engine with nothing to run waits 1 ms instead of spinning | R33 | `output_processor.py`, `ft_sharded_frontend.py`, `media/connector.py`, `async_inproc_client.py` |
 
 These two commits also touch the output threads (FT-37, FT-46), the model thread (FT-34) and the state kept per GPU (FT-40). They are counted here because they make the one-process server behave like stock.
+
+### One bug fixed on 25 December 2026
+
+Commit 57, in `compilation/wrapper.py`. Only with vLLM's compile cache switched off (`VLLM_DISABLE_COMPILE_CACHE=1`, not the default): vLLM ran the compiled model by exchanging the code of the model class's `forward` for the length of the call. Two engines in one process share that class, so one could run code compiled for the other GPU. Now each engine calls its own function. Found by reading. It was not seen to fail in 727 steps, the test forces the overlap and fails on the old code.
 
 ## Patch 2: Output threads
 
@@ -158,6 +163,14 @@ One library that does not declare support for running without the GIL switches i
 | **When a request holds several prompts, their answers are merged without leaving garbage behind.** The merge now looks at a finished task's error instead of raising it | vLLM merges the answers of one request in `merge_async_iterators`. When a prompt had no more answers, the error that says so was raised inside that function. The error then held the function, the function held the task, and the task held the error, so Python could not free any of them without its garbage collector: about 3.5 objects per prompt. Stock leaves the same garbage, but regular Python collects it often and in small pieces. Free-threaded Python waits until new objects are a quarter of all objects, here about 1.2 million, and then stops the server for seconds | **2× H200,** 64 prompts per request, slowest request on the fork before → after, stock in brackets: Qwen3-0.6B with 4 API threads 4.06 → 0.20 s (0.25), with 8 7.10 → 0.20 s (0.43), embeddings 1.92 → 0.66 s (0.78), Qwen2.5-7B 4.44 → 0.49 s (0.73). Chats beside such requests stood still for up to 5.20 s, now 0.07 (0.04). With 8 API threads 13,163 → 15,443 prompts/s (13,879), all of it time that is no longer lost. No cost found on loads that never froze: 1.01, 1.00 and 0.995 | on, no switch | commit 56; `utils/async_utils.py` |
 
 **What it does not cover:** a client that leaves in the middle of an answer still leaves garbage behind, on stock too. The cause is in `anyio`, a dependency. An error in the middle of an answer does as well.
+
+## Patch 12: Launch kernels without shared lookups
+
+| What it does | Why | Measured effect | State | Where |
+|---|---|---|---|---|
+| **The engines start their GPU operations without looking anything up in a cache that all threads share.** PyTorch's launcher gets the addresses of GPU tensors instead of the tensors. And the check whether a model parameter overrides torch functions is switched off during the forward pass, if no parameter does | vLLM records GPU graphs for steps of up to 512 tokens. In a larger step, and always in eager mode, Python starts every operation itself. PyTorch then asks every argument for its attributes by name and builds the name as a new string each time, about 1,300 times per model call. Python 3.14 keeps such lookups in one cache for all threads and recognises a name by its address, so a new string never matches and replaces another entry. With two engines, each thread kept throwing out the other's strings, which only the thread that made them may free, so they waited for each other under a lock | **2× H200,** Qwen3-0.6B, before → after, stock in brackets. The model call alone, with 16 chats and 48 new prompts in every step: 12.3 → 9.8 ms (9.1), in eager mode 14.1 → 12.1 ms (11.1). Servers with 4 API servers, averages of two repeats: 32 chats beside batch requests 11.1 → 13.0 per second (13.2), with 10% more batch prompts answered at the same time. 256 parallel chats 169 → 191 (187). 256 parallel one-token requests 4,276 → 4,649 per second (4,874). Batch requests alone 11,108 → 12,368 prompts/s (11,690). 32 chats alone and 4K-token prompts do not change, nor does Qwen2.5-7B, where the GPU is the limit | on | commit 58; `compilation/kernel_launch.py`, `compilation/decorators.py` |
+
+**What it does not cover:** the model call still takes 7 to 9% longer than on stock. That part is spread over the reference counts of tens of thousands of shared objects. Tensor classes that override torch functions, such as torchao's quantized weights, keep the check. Python 3.16 fixes the cause itself with a cache per class.
 
 ## Every option and its default
 
@@ -244,7 +257,7 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 
 ## Tests
 
-`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 56), 91 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27, FT-33 to FT-49 and patch 11. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
+`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 58), 99 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27, FT-33 to FT-49 and patches 11 and 12. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
 
 ## Change history
 
@@ -268,3 +281,4 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 | 24 Dec 2026 | **FT-49: up to 8 picture threads by default** (H16), the user's decision after the H200 run. 89 tests, two of them fail with the old default. Answers match stock as closely as stock matches itself, with one and with two API threads |
 | 24 Dec 2026 | **Commits regrouped into ten patches** (user's decision): a patch is one major change, and several commits can belong to it. Only titles changed, the code of every commit is the same. The commits with the old titles stay available as tag `ft-numbered-20261224` |
 | 24 Dec 2026 | **Patch 11: no garbage from requests with several prompts** (R14), after 72 timed runs on 2× H200. 91 tests. One of the two new ones fails on the old code, and each of two wrong versions is caught. Answers match stock as closely as stock matches itself: 515 of 528 under load, stock against itself also 515 |
+| 25 Dec 2026 | **Patch 12: kernels are launched without lookups that all threads share** (H17, and most of what made eager mode slow), found by counting every cache miss and lock wait in a copy of Python, and measured on 2× H200. 99 tests, eight of them new. Hidden states and sampled tokens are bit for bit the same as before, answers match stock as closely as stock matches itself: 513 of 528 under load, stock against itself 514. Commit 57 is a fix under patch 1, for a compile cache that is switched off |

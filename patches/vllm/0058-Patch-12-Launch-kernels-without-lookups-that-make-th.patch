@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:42:47 +0530
+Subject: [PATCH] Patch 12: Launch kernels without lookups that make the
+ engines wait for each other
+
+---
+ tests/v1/engine/test_ft_inproc.py | 129 +++++++++++++++++++++++++++++-
+ vllm/compilation/decorators.py    |  15 +++-
+ vllm/compilation/kernel_launch.py |  70 ++++++++++++++++
+ 3 files changed, 211 insertions(+), 3 deletions(-)
+ create mode 100644 vllm/compilation/kernel_launch.py
+
+diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
+index 7974c96af..8f1d1d04f 100644
+--- a/tests/v1/engine/test_ft_inproc.py
++++ b/tests/v1/engine/test_ft_inproc.py
+@@ -27,13 +27,16 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
+ from transformers import PreTrainedTokenizerFast
+ 
+ from vllm import ft_config
++from vllm.compilation import decorators, kernel_launch
++from vllm.compilation.decorators import support_torch_compile
+ from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+-from vllm.config.compilation import CUDAGraphMode
++from vllm.config.compilation import CompilationMode, CUDAGraphMode
+ from vllm.connections import HTTPConnection
+ from vllm.device_allocator import cumem
+ from vllm.entrypoints.openai.api_server import create_server_socket
+ from vllm.entrypoints.openai.ft_threaded_api_server import _make_worker_sockets
+ from vllm.entrypoints.serve.instrumentator import metrics as http_metrics
++from vllm.model_executor.parameter import BasevLLMParameter
+ from vllm.multimodal import MULTIMODAL_REGISTRY, ft_shared
+ from vllm.multimodal.inputs import MultiModalFieldConfig
+ from vllm.multimodal.processing import BaseMultiModalProcessor, TimingContext
+@@ -1578,6 +1581,130 @@ def test_an_error_of_one_prompt_ends_the_request():
+     asyncio.run(request())
+ 
+ 
++class _Launcher:
++    def __init__(self):
++        self.launched = []
++
++    def _launch_kernel(self, function, x, y, z, warps, shared, types, args, stream):
++        self.launched.append(args)
++
++
++class _OnGpu(torch.Tensor):
++    is_cuda = True
++
++
++def test_kernels_are_launched_with_addresses():
++    launcher = pytest.importorskip("torch._inductor.runtime.static_triton_launcher")
++    kernel_launch.pass_addresses_to_static_launcher()
++    kernel_launch.pass_addresses_to_static_launcher()  # once is enough
++    kernel = object.__new__(launcher.StaticallyLaunchedCudaKernel)
++    kernel.__dict__.update(
++        C_impl=_Launcher(),
++        function=1,
++        num_warps=4,
++        shared=0,
++        arg_tys="OOOlf",
++        has_global_scratch=True,
++        has_profile_scratch=False,
++    )
++    on_host = torch.ones(8)
++    on_gpu = torch.ones(8).as_subclass(_OnGpu)
++    kernel.run(1, 1, 1, 0, on_gpu, on_gpu[2:], on_host, 7, 0.5)
++    (args,) = kernel.C_impl.launched
++    assert args[:2] == (on_gpu.data_ptr(), on_gpu.data_ptr() + 8)
++    assert args[2] is on_host
++    assert args[3:] == (7, 0.5, None)
++
++
++class _Scaled(torch.Tensor):
++    """Overrides a torch function, as quantized tensors do."""
++
++    @classmethod
++    def __torch_function__(cls, func, types, args=(), kwargs=None):
++        out = super().__torch_function__(func, types, args, kwargs or {})
++        return out * 10 if func is torch.nn.functional.linear else out
++
++
++class _Linear(torch.nn.Module):
++    def __init__(self, weight):
++        super().__init__()
++        self.weight = weight
++        self.checked = []
++
++    def forward(self, x):
++        self.checked.append(torch._C._is_torch_function_enabled())
++        return torch.nn.functional.linear(x, self.weight)
++
++
++def _vllm_parameter(data):
++    return torch.nn.Parameter.__new__(BasevLLMParameter, data, requires_grad=False)
++
++
++@pytest.mark.parametrize(
++    "weight, checks",
++    [
++        (lambda d: torch.nn.Parameter(d, requires_grad=False), False),
++        (_vllm_parameter, False),
++        (lambda d: torch.nn.Parameter(d.as_subclass(_Scaled), False), True),
++        (lambda d: torch.nn.Parameter(d.as_subclass(_OnGpu), False), True),
++    ],
++)
++def test_only_plain_parameters_skip_the_torch_function_checks(weight, checks):
++    model = _Linear(weight(torch.eye(4)))
++    x = torch.arange(4.0)
++    expected = model(x)
++    for _ in range(2):
++        with kernel_launch.skip_torch_function_checks(model):
++            assert torch.equal(model(x), expected)
++    assert model.checked == [True, checks, checks]
++    assert torch._C._is_torch_function_enabled()
++
++
++def _compilable_linear():
++    class Model(_Linear):
++        def __init__(self):
++            super().__init__(_vllm_parameter(torch.eye(4)))
++
++        def forward(self, x: torch.Tensor):
++            return super().forward(x)
++
++    return support_torch_compile(dynamic_arg_dims={"x": 0})(Model)
++
++
++def _config(mode):
++    return SimpleNamespace(
++        compilation_config=SimpleNamespace(
++            mode=mode,
++            cudagraph_mode=CUDAGraphMode.NONE,
++            use_inductor_graph_partition=False,
++        )
++    )
++
++
++def test_models_skip_the_checks_compiled_and_in_eager_mode():
++    eager = _compilable_linear()(vllm_config=_config(CompilationMode.NONE))
++    eager(torch.ones(4))
++    assert eager.checked == [False]
++
++    compiled = _compilable_linear()(vllm_config=_config(CompilationMode.NONE))
++    compiled.do_not_compile = False
++    compiled.aot_compiled_fn = type(compiled).forward
++    compiled(torch.ones(4))
++    assert compiled.checked == [False]
++
++
++def test_compiled_models_pass_addresses_to_the_launcher(monkeypatch):
++    class Installed(Exception):
++        pass
++
++    def install():
++        raise Installed
++
++    monkeypatch.setattr(decorators, "pass_addresses_to_static_launcher", install)
++    with pytest.raises(Installed):
++        _compilable_linear()(vllm_config=_config(CompilationMode.VLLM_COMPILE))
++
++
+ def test_engines_that_share_a_model_class_run_their_own_compiled_code():
+     class Model(TorchCompileWithNoGuardsWrapper):
+         def __init__(self, compiled):
+diff --git a/vllm/compilation/decorators.py b/vllm/compilation/decorators.py
+index f1dbde566..102d464c3 100644
+--- a/vllm/compilation/decorators.py
++++ b/vllm/compilation/decorators.py
+@@ -16,6 +16,10 @@ from torch._dynamo.symbolic_convert import InliningInstructionTranslator
+ 
+ import vllm.envs as envs
+ from vllm.compilation.counter import compilation_counter
++from vllm.compilation.kernel_launch import (
++    pass_addresses_to_static_launcher,
++    skip_torch_function_checks,
++)
+ from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+ from vllm.config import (
+     CompilationMode,
+@@ -396,6 +400,7 @@ def _support_torch_compile(
+         if self.do_not_compile:
+             return
+ 
++        pass_addresses_to_static_launcher()
+         self._dynamic_arg_dims = dynamic_arg_dims
+ 
+         self.was_aot_compile_fn_loaded_from_disk = False
+@@ -503,8 +508,11 @@ def _support_torch_compile(
+         # torch.compiler.is_compiling() means we are inside the compilation
+         # e.g. TPU has the compilation logic in model runner, so we don't
+         # need to compile the model inside.
+-        if self.do_not_compile or torch.compiler.is_compiling():
++        if torch.compiler.is_compiling():
+             return self.forward(*args, **kwargs)
++        if self.do_not_compile:
++            with skip_torch_function_checks(self):
++                return self.forward(*args, **kwargs)
+ 
+         # If skip_compiled is set, bypass compiled model call. This is used e.g. for
+         # enc-dec models where tensor shapes/types vary across invocations, preventing
+@@ -516,7 +524,10 @@ def _support_torch_compile(
+         # The partition wrapper must be active at runtime for CUDA graph
+         # capture to work correctly with inductor graph partitioning.
+         if getattr(self, "aot_compiled_fn", None) is not None:
+-            with maybe_use_cudagraph_partition_wrapper(self.vllm_config):
++            with (
++                maybe_use_cudagraph_partition_wrapper(self.vllm_config),
++                skip_torch_function_checks(self),
++            ):
+                 return self.aot_compiled_fn(self, *args, **kwargs)
+ 
+         ds_type = self.compilation_config.dynamic_shapes_config.type
+diff --git a/vllm/compilation/kernel_launch.py b/vllm/compilation/kernel_launch.py
+new file mode 100644
+index 000000000..8d1091192
+--- /dev/null
++++ b/vllm/compilation/kernel_launch.py
+@@ -0,0 +1,70 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Launch kernels from several threads without shared Python state.
++
++A step that is too large for a CUDA graph launches each kernel from Python.
++torch then looks up ``data_ptr`` and ``__torch_function__`` with a new string
++every time. CPython's attribute cache is shared by all threads and compares
++names by address, so each lookup misses and replaces an entry. Two engines of
++one process kept evicting each other's names, which only their owner may free.
++"""
++
++from contextlib import AbstractContextManager, nullcontext
++from itertools import chain
++from typing import Any
++
++import torch
++
++_installed = False
++
++
++def pass_addresses_to_static_launcher() -> None:
++    """Give torch's kernel launcher addresses, which need no lookup."""
++    global _installed
++    if _installed:
++        return
++    _installed = True
++    try:
++        from torch._inductor.runtime.static_triton_launcher import (
++            StaticallyLaunchedTritonKernel,
++        )
++    except ImportError:
++        return
++    launch = StaticallyLaunchedTritonKernel.run
++    Tensor = torch.Tensor
++
++    def run(self, grid_x, grid_y, grid_z, stream, *args) -> None:
++        # The launcher translates the addresses of host tensors itself.
++        args = [
++            a.data_ptr() if isinstance(a, Tensor) and a.is_cuda else a for a in args
++        ]
++        launch(self, grid_x, grid_y, grid_z, stream, *args)
++
++    StaticallyLaunchedTritonKernel.run = run
++
++
++def _overrides_torch_functions(tensor: torch.Tensor) -> bool:
++    from vllm.model_executor.parameter import BasevLLMParameter
++
++    if type(tensor) is torch.Tensor:
++        return False
++    function = type(tensor).__torch_function__
++    return getattr(function, "__func__", function) not in (
++        torch.nn.Parameter.__torch_function__,
++        BasevLLMParameter.__torch_function__.__func__,
++    )
++
++
++def skip_torch_function_checks(module: torch.nn.Module) -> AbstractContextManager:
++    """For a forward pass whose parameters do not override torch functions.
++
++    vLLM's parameters behave as plain tensors in every function, but torch looks
++    that up again for each use. Subclasses that do override functions, such as
++    torchao's, keep the checks.
++    """
++    plain: Any = module.__dict__.get("_ft_plain_tensors")
++    if plain is None:
++        tensors = chain(module.parameters(), module.buffers())
++        plain = not any(map(_overrides_torch_functions, tensors))
++        module.__dict__["_ft_plain_tensors"] = plain
++    return torch._C.DisableTorchFunctionSubclass() if plain else nullcontext()

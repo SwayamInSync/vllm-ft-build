@@ -1,0 +1,136 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:42:46 +0530
+Subject: [PATCH] Patch 1: Give each engine its own compiled code when the
+ compile cache is off
+
+---
+ tests/v1/engine/test_ft_inproc.py | 40 +++++++++++++++++++++++++++++++
+ vllm/compilation/wrapper.py       | 37 +++++++++++++++-------------
+ 2 files changed, 61 insertions(+), 16 deletions(-)
+
+diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
+index 1a7e78d24..7974c96af 100644
+--- a/tests/v1/engine/test_ft_inproc.py
++++ b/tests/v1/engine/test_ft_inproc.py
+@@ -27,6 +27,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
+ from transformers import PreTrainedTokenizerFast
+ 
+ from vllm import ft_config
++from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.connections import HTTPConnection
+ from vllm.device_allocator import cumem
+@@ -1575,3 +1576,42 @@ def test_an_error_of_one_prompt_ends_the_request():
+             await other.__anext__()
+ 
+     asyncio.run(request())
++
++
++def test_engines_that_share_a_model_class_run_their_own_compiled_code():
++    class Model(TorchCompileWithNoGuardsWrapper):
++        def __init__(self, compiled):
++            self._compiled_bytecode = compiled.__code__
++            self.layerwise_nvtx_tracing_enabled = False
++            self.vllm_config = SimpleNamespace(
++                compilation_config=SimpleNamespace(mode=None)
++            )
++
++        def forward(self, wait, *, scale=1):
++            return "not compiled"
++
++    def first(self, wait, *, scale=1):
++        wait()
++        return "first", scale
++
++    def second(self, wait, *, scale=1):
++        wait()
++        return "second", scale
++
++    original = Model.forward.__code__
++    models = [Model(first), Model(second)]
++    entered, leave = threading.Barrier(3), [threading.Event(), threading.Event()]
++
++    def wait(i):
++        entered.wait(10)
++        leave[i].wait(10)
++
++    with ThreadPoolExecutor(2) as pool:
++        running = [pool.submit(m, partial(wait, i)) for i, m in enumerate(models)]
++        entered.wait(10)  # both engines are inside their compiled code
++        assert Model.forward.__code__ is original
++        for event, result in zip(leave, running):
++            event.set()
++            result.result(10)
++        assert [r.result() for r in running] == [("first", 1), ("second", 1)]
++    assert Model.forward.__code__ is original
+diff --git a/vllm/compilation/wrapper.py b/vllm/compilation/wrapper.py
+index 5635fe03a..2cc9e200d 100644
+--- a/vllm/compilation/wrapper.py
++++ b/vllm/compilation/wrapper.py
+@@ -6,7 +6,7 @@ import sys
+ from abc import abstractmethod
+ from collections.abc import Callable, Generator
+ from contextlib import contextmanager, nullcontext
+-from types import CodeType
++from types import CodeType, FunctionType, MethodType
+ from typing import Any, ParamSpec, TypeVar
+ 
+ import torch
+@@ -182,10 +182,9 @@ class TorchCompileWithNoGuardsWrapper:
+                     self._compiled_callable, *args, **kwargs
+                 )
+             else:
+-                with self._dispatch_to_compiled_code():
+-                    return self._call_with_optional_nvtx_range(
+-                        self.forward, *args, **kwargs
+-                    )
++                return self._call_with_optional_nvtx_range(
++                    self._compiled_forward(), *args, **kwargs
++                )
+         else:
+             ctx = (
+                 nullcontext()
+@@ -261,25 +260,31 @@ class TorchCompileWithNoGuardsWrapper:
+             )
+             raise RuntimeError(msg)
+ 
+-    @contextmanager
+-    def _dispatch_to_compiled_code(self) -> Generator[None, None, None]:
++    def _compiled_forward(self) -> Callable[..., Any]:
+         # noqa: E501
+         """
+-        Context manager to dispatch to internally compiled code for torch<2.8.
++        ``forward`` with the internally compiled code, for torch<2.8.
+         Why does this work? Because Dynamo guarantees that the compiled
+         bytecode has exactly the same arguments, cell variables, and free
+-        variables as the original code. Therefore we can directly switch
+-        the code object in the function and call it.
++        variables as the original code. Therefore we can directly call a
++        function made from it.
+ 
+         See https://dev-discuss.pytorch.org/t/what-is-the-relationship-requirement-among-original-bytecode-transformed-bytecode-and-bytecode-returned-by-hooks-in-dynamo/1693/7 for more details.
++
++        The code of the class's own function stays as it is: several engines in
++        one process share the class, and each has its own compiled code.
+         """  # noqa: E501 line too long
+-        original = self.original_code_object()
+         assert self._compiled_bytecode is not None
+-        self.__class__.forward.__code__ = self._compiled_bytecode
+-        try:
+-            yield
+-        finally:
+-            self.__class__.forward.__code__ = original
++        original = self.__class__.forward
++        compiled = FunctionType(
++            self._compiled_bytecode,
++            original.__globals__,
++            original.__name__,
++            original.__defaults__,
++            original.__closure__,
++        )
++        compiled.__kwdefaults__ = original.__kwdefaults__
++        return MethodType(compiled, self)
+ 
+ 
+ def reset_compile_wrapper(model: torch.nn.Module) -> None:
