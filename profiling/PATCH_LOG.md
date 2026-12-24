@@ -221,7 +221,7 @@ All versions equal stock's, except `tokenizers`.
 | Backlog | Problem | Plan |
 |---|---|---|
 | R14 | **Many clients that leave in the middle of an answer can still make garbage collection freeze the server.** FT only. The other source, requests with several prompts, is fixed by patch 11 | part 2, in `anyio` and CPython |
-| H17 | On Qwen3-0.6B, chats beside requests of 64 prompts are slower than on stock: 11 against 15 chats/s on 2× H200 | not looked into yet |
+| H17 | On Qwen3-0.6B, chats beside requests of 64 prompts are slower than on stock: 11 against 15 chats/s on 2× H200 | explained 24 Dec: in steps too large for a recorded GPU graph, the model threads of two engines slow each other down. The same weakness as eager mode (P2-0) |
 | R15 | The first output token of a long prompt decodes the whole prompt again, about 30 ms at 100K tokens. Stock 0.22.1 has it too, and vLLM 0.35.0 has fixed it | port upstream's fix |
 | R18 | One thread prepares all pictures of an API thread, and memory faults slow it down with large pictures | several threads |
 | R11 | API threads slow each other down on shared objects, more than FT-17 covers | part 2, in CPython |
