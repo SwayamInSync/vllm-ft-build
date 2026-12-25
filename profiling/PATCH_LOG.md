@@ -9,7 +9,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 - **FT numbers** name single parts inside a patch. Until 24 December 2026 they were the titles of the commits, and older notes still use them. No new ones are given.
 
 - **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), in `env/ft/vllm` after `repro/build_ft.sh`.
-- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 58 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
+- **Everything is committed,** on branch `vllm-ft-v0.22.1`: 60 commits on top of the base. [`patches/vllm/`](../patches/vllm/) keeps them as files with the same number, so file 0035 is commit 35.
 - **On GitHub** since 23 December 2026. How to build and test it: [`repro/README.md`](../repro/README.md).
 - **New work:** a new major change gets the next patch number. A fix or an improvement is a new commit with the number of the patch it belongs to. Then run `make_patches.sh` in `patches/`, which writes the files again from the commits.
 - `FT_BACKLOG.md`, `VLM_PLAN.md`, the H200 result folders and `patches/old/`, named below, are working notes that are not in this repository. The R and P numbers come from that backlog.
@@ -20,7 +20,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 
 | Patch | Major change | In one line | Commits | Parts |
 |---|---|---|---|---|
-| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) | The port itself: one engine thread per GPU, several API threads, requests passed by reference, started with stock's command line. Two commits of fixes from the audit and the tests are here too | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57 | FT-05, FT-07, FT-08, FT-09, FT-15, FT-19, FT-33 to FT-46 |
+| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) | The port itself: one engine thread per GPU, several API threads, requests passed by reference, started with stock's command line. Two commits of fixes from the audit and the tests are here too | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57, 59, 60 | FT-05, FT-07, FT-08, FT-09, FT-15, FT-19, FT-33 to FT-46 |
 | 2 | [**Output threads**](#patch-2-output-threads) | Tokens become text and logprobs on threads of their own, each with its own tokenizer | 9, 12, 23, 33, 49, 50, first version in 6 | FT-06, FT-13, FT-14, FT-16, FT-27 |
 | 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | Compiled code and CUDA graphs are kept per GPU | 3, 8, 31, 32 | FT-10, FT-11, FT-12 |
 | 4 | [**Keep the GIL off**](#patch-4-keep-the-gil-off) | No module turns the GIL back on | 26, 27, 28 | FT-22, FT-23, FT-24 |
@@ -88,6 +88,25 @@ These two commits also touch the output threads (FT-37, FT-46), the model thread
 ### One bug fixed on 25 December 2026
 
 Commit 57, in `compilation/wrapper.py`. Only with vLLM's compile cache switched off (`VLLM_DISABLE_COMPILE_CACHE=1`, not the default): vLLM ran the compiled model by exchanging the code of the model class's `forward` for the length of the call. Two engines in one process share that class, so one could run code compiled for the other GPU. Now each engine calls its own function. Found by reading. It was not seen to fail in 727 steps, the test forces the overlap and fails on the old code.
+
+### Two improvements on 25 December 2026
+
+Found because chats beside batch requests were slower than on stock with a 7B model on 2× H200, although nothing in the fork was busier. Both changes are in the way requests reach the engines.
+
+| Commit | What it does | Why | Measured effect | Where |
+|---|---|---|---|---|
+| 59 | **A request with several prompts is divided evenly over the engines.** Its first prompt goes to the engine with the fewest requests in flight, as before, the others take the engines in turn | The number of requests in flight falls by more than a hundred when a large step ends. Following it for every prompt sent the next prompts to the engine that had just finished one, so only 45% of the batch requests were divided about evenly (all of them with the change, and on stock). The answer waits for the larger part | see below | `async_inproc_client.py`, `api_server.py` |
+| 60 | **The step thread builds waiting requests while it waits for the GPU.** Between two steps it only admits them | Two steps are in flight. If the one that runs is short, the GPU has nothing to do until the next one is ready. From the end of a step to the next start with 128 or more new prompts: 10.5 ms before, 9.0 ms now, stock 9.4 | see below | `async_inproc_client.py`, `uniproc_executor.py` |
+
+Together on 2× H200 with Qwen2.5-7B-Instruct-1M, tokens per second for 32 chats beside batch requests of 64 prompts, three rounds (`N8` in `scout/runner.py`):
+
+| Batch requests | Stock | Before | Now |
+|---|---|---|---|
+| 8 clients that wait for their answers | 709 | 648 | 670 |
+| 24 per second | 3,160 | 3,147 | 3,181 |
+| 36 per second | 1,452 | 1,407 | 1,447 |
+
+The batch prompts per second are the same in all three versions. Stock's rule for all models that are not mixtures of experts is to take the engines in turn for every prompt. That was tried and is worse where requests differ in size: with a long prompt every second beside the chats it lost 12% on the development machine. Asking the GPU all the time whether a step is done slows the thread that launches kernels by 3%, so it is asked every 20 µs.
 
 ## Patch 2: Output threads
 
@@ -257,7 +276,7 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 
 ## Tests
 
-`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 58), 99 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27, FT-33 to FT-49 and patches 11 and 12. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
+`tests/v1/engine/test_ft_inproc.py` (commit 39, extended by commits 40, 47 and 50 to 60), 112 tests for FT-08, FT-09, FT-12, FT-20, FT-21, FT-27, FT-33 to FT-49 and patches 11 and 12. Undoing any one of the fixes FT-34 to FT-46 makes at least one fail. **No other part has a test of its own**, which matters most for the race fixes FT-13 to FT-15. The benchmark's answer checks (`scout/equiv.py`, `scout/dual.py`) cover the whole fork from outside.
 
 ## Change history
 
@@ -282,3 +301,4 @@ The fork without them is as fast on the H200 and gives stock's answers ([RESULTS
 | 24 Dec 2026 | **Commits regrouped into ten patches** (user's decision): a patch is one major change, and several commits can belong to it. Only titles changed, the code of every commit is the same. The commits with the old titles stay available as tag `ft-numbered-20261224` |
 | 24 Dec 2026 | **Patch 11: no garbage from requests with several prompts** (R14), after 72 timed runs on 2× H200. 91 tests. One of the two new ones fails on the old code, and each of two wrong versions is caught. Answers match stock as closely as stock matches itself: 515 of 528 under load, stock against itself also 515 |
 | 25 Dec 2026 | **Patch 12: kernels are launched without lookups that all threads share** (H17, and most of what made eager mode slow), found by counting every cache miss and lock wait in a copy of Python, and measured on 2× H200. 99 tests, eight of them new. Hidden states and sampled tokens are bit for bit the same as before, answers match stock as closely as stock matches itself: 513 of 528 under load, stock against itself 514. Commit 57 is a fix under patch 1, for a compile cache that is switched off |
+| 25 Dec 2026 | **Requests are divided evenly over the engines, and built while the GPU works** (H18, two commits under patch 1), after 45 timed runs of a 7B model on 2× H200, and 24 of Qwen3-0.6B without a loss. 112 tests, 13 of them new, each of eleven deliberate breaks is caught. Answers match stock as closely as stock matches itself: 514 of 528 under load, stock against itself 517 |

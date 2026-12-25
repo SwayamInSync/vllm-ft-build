@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:25:12 +0530
+Subject: [PATCH] Patch 1: Build requests while the step thread waits for the
+ GPU
+
+---
+ tests/v1/engine/test_ft_inproc.py     | 127 +++++++++++++++++++++++++-
+ vllm/v1/engine/async_inproc_client.py |  60 +++++++++---
+ vllm/v1/executor/uniproc_executor.py  |  47 ++++++++--
+ 3 files changed, 213 insertions(+), 21 deletions(-)
+
+diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
+index d5d488632..6d2e7d52f 100644
+--- a/tests/v1/engine/test_ft_inproc.py
++++ b/tests/v1/engine/test_ft_inproc.py
+@@ -65,10 +65,14 @@ from vllm.v1.engine.ft_sharded_frontend import ShardedOutputProcessor
+ from vllm.v1.engine.input_processor import InputProcessor
+ from vllm.v1.engine.output_processor import OutputProcessor, RequestOutputCollector
+ from vllm.v1.engine.parallel_sampling import ParentRequest
+-from vllm.v1.executor.uniproc_executor import ModelThread
++from vllm.v1.executor.uniproc_executor import (
++    AsyncOutputFuture,
++    ModelThread,
++    ModelThreadFuture,
++)
+ from vllm.v1.metrics.loggers import PrometheusStatLogger
+ from vllm.v1.metrics.stats import IterationStats, PrefillStats, SchedulerStats
+-from vllm.v1.outputs import LogprobsLists
++from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists
+ from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+ from vllm.v1.request import Request, RequestStatus
+ from vllm.v1.structured_output import StructuredOutputManager
+@@ -360,6 +364,125 @@ def test_a_request_that_cannot_be_prepared_fails_alone(stepping_pool, num_tokens
+     assert not stepping_pool._req_owner and stepping_pool._engines[0].inflight == 0
+ 
+ 
++def build_all_ahead(pool, eng):
++    for _ in range(eng.input_q.qsize()):
++        pool._build_ahead(eng)
++
++
++def test_requests_are_built_ahead_and_admitted_in_order(pool):
++    eng = make_engine()
++    eng.core.reset = lambda: eng.core.log.append(("call",))
++    for request_id in ("a", "b"):
++        pool._enqueue_add(eng, make_request(request_id, 32))
++    eng.input_q.put((aic._ABORT, ["a"]))
++    eng.input_q.put((aic._CALL, (Future(), "reset", ())))
++    pool._enqueue_add(eng, make_request("c", 32))
++    build_all_ahead(pool, eng)
++    # Nothing reached the scheduler, and what follows the call was not touched.
++    assert eng.core.log == [("inline", "a"), ("inline", "b")]
++    assert eng.input_q.qsize() == 1
++    pool._drain_input(eng, 0)
++    assert eng.core.log[2:] == [
++        ("add", "a", 2),
++        ("add", "b", 2),
++        ("abort", "a"),
++        ("call",),
++        ("inline", "c"),
++        ("add", "c", 2),
++    ]
++    assert not eng.backlog and eng.input_q.empty()
++
++
++def test_a_chunk_built_ahead_waits_for_the_hashes_of_the_first_one(pool):
++    release = threading.Event()
++    inner = get_request_block_hasher(BLOCK, sha256)
++
++    def hasher(request):
++        if request.num_tokens == 160:
++            assert release.wait(10)
++        return inner(request)
++
++    eng = make_engine(hasher)
++    pool._enqueue_add(eng, make_request("slow", 160))
++    eng.input_q.put((aic._ADD, make_request("slow", 32)))
++    build_all_ahead(pool, eng)
++    pool._drain_input(eng, 0)
++    assert eng.core.log == [("inline", "slow")]
++    release.set()
++    drain_until(pool, eng, lambda: len(eng.core.log) == 4)
++    assert eng.core.log[1:] == [
++        ("prebuilt", "slow"),
++        ("add", "slow", 10),
++        ("add", "slow", 2),
++    ]
++
++
++def test_a_request_that_cannot_be_built_ahead_fails_alone(stepping_pool):
++    stepping_pool._closed = True  # the test takes the place of the step thread
++    for eng in stepping_pool._engines:
++        eng.thread.join(5)
++    stepping_pool._closed, eng = False, stepping_pool._engines[0]
++    for request_id in ("bad", "good"):
++        request = make_request(request_id, 4)
++        request.client_index = 0
++        eng.input_q.put((aic._ADD, request))
++    build_all_ahead(stepping_pool, eng)
++    assert stepping_pool._clients[0].seen.empty()
++    stepping_pool._drain_input(eng, 0)
++    assert stepping_pool._clients[0].seen.get_nowait() == ("bad", FinishReason.ERROR)
++    assert list(eng.core.scheduler.left) == ["good"]
++
++
++class FakeStepOutput(AsyncModelRunnerOutput):
++    """The output of a step that the GPU finishes when it is asked again."""
++
++    def __init__(self, event_name):
++        self.queries, self.finished = 0, False
++        setattr(self, event_name, SimpleNamespace(query=self.query))
++
++    def query(self):
++        self.queries += 1
++        self.finished = self.queries == 3
++        return self.finished
++
++    def get_output(self):
++        assert self.finished
++        return "output"
++
++
++@pytest.mark.parametrize("event_name", ["copy_event", "async_copy_ready_event"])
++@pytest.mark.parametrize("model_thread", [False, True])
++def test_the_step_thread_works_while_the_gpu_does(event_name, model_thread):
++    output, worked = FakeStepOutput(event_name), []
++
++    def work():
++        assert not output.finished
++        worked.append(output.queries)
++
++    if model_thread:
++        inner = Future()
++        future = ModelThreadFuture(inner, True, work)
++        threading.Timer(0.05, inner.set_result, [output]).start()
++    else:
++        future = AsyncOutputFuture(output, True, work)
++    assert future.result() == "output"
++    assert set(worked) == {1, 2} and output.queries == 3
++    assert future.result() == "output" and output.queries == 3
++
++
++def test_errors_of_a_step_and_of_the_work_beside_it_are_raised():
++    inner = Future()
++    inner.set_exception(ValueError("step"))
++    with pytest.raises(ValueError, match="step"):
++        ModelThreadFuture(inner, True, lambda: None).result()
++
++    def broken():
++        raise RuntimeError("work")
++
++    with pytest.raises(RuntimeError, match="work"):
++        AsyncOutputFuture(FakeStepOutput("copy_event"), True, broken).result()
++
++
+ def test_shutdown_without_timeout_aborts_running_requests(stepping_pool):
+     submit(stepping_pool, "a", 100_000)
+     submit(stepping_pool, "b", 100_000)
+diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
+index ffe0f4f27..a5b39ce70 100644
+--- a/vllm/v1/engine/async_inproc_client.py
++++ b/vllm/v1/engine/async_inproc_client.py
+@@ -83,6 +83,7 @@ _ABORT = "abort"
+ _CALL = "call"
+ _HASHING = "hashing"
+ _HASHED = "hashed"
++_BUILT = "built"
+ 
+ _FWD_CTX_PATCHED = False
+ 
+@@ -227,6 +228,7 @@ class _InprocEnginePool:
+             )
+             eng = _Engine(index, core)
+             core.finish_early = partial(self._finish_early, eng)
++            core.model_executor.while_waiting = partial(self._build_ahead, eng)
+             self._engines.append(eng)
+ 
+         self._prehash_min_tokens = int(
+@@ -391,6 +393,38 @@ class _InprocEnginePool:
+             return eng.backlog.popleft()
+         return eng.input_q.get(wait > 0, wait or None)
+ 
++    def _build_ahead(self, eng: _Engine) -> None:
++        """Build the next queued request while the step thread waits for the GPU.
++
++        Only admitting it is left for the time between two steps, in which a GPU
++        with a short step can fall idle. The messages keep their order, and
++        nothing overtakes a call.
++        """
++        if not eng.input_q.queue:  # takes no lock, this is polled
++            return
++        if eng.backlog and eng.backlog[-1][0] == _CALL:
++            return
++        try:
++            kind, payload = eng.input_q.get_nowait()
++        except queue.Empty:
++            return
++        if kind == _ADD:
++            kind, payload = _BUILT, (payload, self._build(eng, payload))
++        eng.backlog.append((kind, payload))
++
++    @staticmethod
++    def _build(eng: _Engine, request, req: Request | None = None):
++        """Return what the scheduler needs, or the exception that building raised."""
++        with trace_span("Core preprocess request", "core_schedule") as span:
++            try:
++                built = eng.core.preprocess_add_request(request, req)
++            except Exception as exc:  # noqa: BLE001 - only this request fails
++                return exc
++            if span:
++                span.finish_timing()
++                span.add_arg("request_id", request.request_id)
++        return built
++
+     def _finish_hashing(self, eng: _Engine) -> None:
+         """Admit requests sent before a call that are still being hashed.
+ 
+@@ -420,10 +454,11 @@ class _InprocEnginePool:
+                 self._admit(eng, request, req)
+             for message in waiting:
+                 self._handle_input(eng, *message)
+-        elif kind == _ADD:
+-            waiting = eng.hashing.get(payload.request_id)
++        elif kind in (_ADD, _BUILT):
++            request, built = payload if kind == _BUILT else (payload, None)
++            waiting = eng.hashing.get(request.request_id)
+             if waiting is None:
+-                self._admit(eng, payload)
++                self._admit(eng, request, built=built)
+             else:
+                 waiting.append((kind, payload))
+         elif kind == _ABORT:
+@@ -530,22 +565,21 @@ class _InprocEnginePool:
+                 self._req_engine[request_id] = eng.index
+                 eng.inflight += 1
+ 
+-    def _admit(self, eng: _Engine, request, req: Request | None = None) -> None:
++    def _admit(
++        self, eng: _Engine, request, req: Request | None = None, built=None
++    ) -> None:
+         self._ensure_route(eng, request)
+         if self._draining:
+             self._finish_early(
+                 eng, request.client_index, [request.request_id], FinishReason.ABORT
+             )
+             return
+-        with trace_span("Core preprocess request", "core_schedule") as span:
+-            try:
+-                req, wave = eng.core.preprocess_add_request(request, req)
+-            except Exception as exc:  # noqa: BLE001 - only this request fails
+-                self._reject(eng, request, exc)
+-                return
+-            if span:
+-                span.finish_timing()
+-                span.add_arg("request_id", req.request_id)
++        if built is None:
++            built = self._build(eng, request, req)
++        if isinstance(built, Exception):
++            self._reject(eng, request, built)
++            return
++        req, wave = built
+         with trace_span("Core admit request to scheduler", "core_schedule") as span:
+             eng.core.add_request(req, wave)
+             if span:
+diff --git a/vllm/v1/executor/uniproc_executor.py b/vllm/v1/executor/uniproc_executor.py
+index 50e418400..9f450e4e3 100644
+--- a/vllm/v1/executor/uniproc_executor.py
++++ b/vllm/v1/executor/uniproc_executor.py
+@@ -27,10 +27,36 @@ from vllm.v1.worker.worker_base import WorkerWrapperBase
+ logger = init_logger(__name__)
+ 
+ 
++# Asking the GPU more often slows the thread that launches kernels meanwhile.
++_QUERY_INTERVAL_S = 20e-6
++
++
++def _get_output(
++    output: AsyncModelRunnerOutput, while_waiting: Callable[[], None] | None
++) -> ModelRunnerOutput:
++    """Wait for the step and call ``while_waiting`` until it is done."""
++    if while_waiting is not None:
++        event = getattr(output, "copy_event", None) or getattr(
++            output, "async_copy_ready_event", None
++        )
++        while event is not None and not event.query():
++            next_query = time.perf_counter() + _QUERY_INTERVAL_S
++            while_waiting()
++            while time.perf_counter() < next_query:
++                while_waiting()
++    return output.get_output()
++
++
+ class AsyncOutputFuture(Future):
+-    def __init__(self, async_output: AsyncModelRunnerOutput, single_value: bool):
++    def __init__(
++        self,
++        async_output: AsyncModelRunnerOutput,
++        single_value: bool,
++        while_waiting: Callable[[], None] | None = None,
++    ):
+         self.async_output = async_output
+         self.single_value = single_value
++        self.while_waiting = while_waiting
+         super().__init__()
+ 
+     def result(self, timeout=None):
+@@ -39,7 +65,7 @@ class AsyncOutputFuture(Future):
+ 
+         if not super().done():
+             try:
+-                output = self.async_output.get_output()
++                output = _get_output(self.async_output, self.while_waiting)
+                 self.set_result(output if self.single_value else [output])
+             except Exception as e:
+                 self.set_exception(e)
+@@ -100,9 +126,15 @@ class ModelThread:
+ 
+ 
+ class ModelThreadFuture(Future):
+-    def __init__(self, inner: Future, single_value: bool):
++    def __init__(
++        self,
++        inner: Future,
++        single_value: bool,
++        while_waiting: Callable[[], None] | None = None,
++    ):
+         self.inner = inner
+         self.single_value = single_value
++        self.while_waiting = while_waiting
+         super().__init__()
+ 
+     def result(self, timeout=None):
+@@ -113,7 +145,7 @@ class ModelThreadFuture(Future):
+             try:
+                 output = self.inner.result()
+                 if isinstance(output, AsyncModelRunnerOutput):
+-                    output = output.get_output()
++                    output = _get_output(output, self.while_waiting)
+                 self.set_result(output if self.single_value else [output])
+             except Exception as e:
+                 self.set_exception(e)
+@@ -121,6 +153,9 @@ class ModelThreadFuture(Future):
+ 
+ 
+ class UniProcExecutor(Executor):
++    # Called again and again while a thread waits for the GPU to end a step.
++    while_waiting: Callable[[], None] | None = None
++
+     def _init_executor(self) -> None:
+         """Initialize the worker and load the model."""
+         self.model_thread: ModelThread | None = None
+@@ -183,7 +218,7 @@ class UniProcExecutor(Executor):
+                 run_method, self.driver_worker, method, args, kwargs
+             )
+             if non_block:
+-                return ModelThreadFuture(inner, single_value)
++                return ModelThreadFuture(inner, single_value, self.while_waiting)
+             result = inner.result()
+             return result if single_value else [result]
+ 
+@@ -194,7 +229,7 @@ class UniProcExecutor(Executor):
+         try:
+             result = run_method(self.driver_worker, method, args, kwargs)
+             if isinstance(result, AsyncModelRunnerOutput):
+-                return AsyncOutputFuture(result, single_value)
++                return AsyncOutputFuture(result, single_value, self.while_waiting)
+             future = Future[Any]()
+             future.set_result(result if single_value else [result])
+         except Exception as e:
