@@ -87,6 +87,13 @@ BLOCKS |= {  # steps too large for a recorded graph, where the model call was sl
         "chats 512 > 256, c32, beside 8 batch requests": cell(0, 512, 256, 32, range=V) | dict(side=(8, 64, 32, 1), window=60),
         "vllm bench: 1K > 256, c64": bench(0, 1024, 256, 64, 1200, warm=64), "32 > 1, c256": cell(0, 32, 1, 256) | dict(window=20)}, 60, 3),
 }
+BLOCKS |= {  # chats beside batch requests on full GPUs: clients that wait for their answers, and a fixed number of batch requests per second, which is the same work on both sides
+    "N8": (["7B-1M"], ["P4", "FT4"], {
+        "chats 512 > 256, c32, beside 8 batch requests": cell(0, 512, 256, 32, range=V) | dict(side=(8, 64, 32, 1), window=60),
+        "chats 512 > 256, c32, beside 24 batch requests per s": cell(0, 512, 256, 32, range=V) | dict(side=(0, 64, 32, 1), side_rate=24, window=40),
+        "chats 512 > 256, c32, beside 36 batch requests per s": cell(0, 512, 256, 32, range=V) | dict(side=(0, 64, 32, 1), side_rate=36, window=50),
+        "vllm bench: 1K > 256, c64": bench(0, 1024, 256, 64, 1200, warm=64), "32 > 1, c256": cell(0, 32, 1, 256) | dict(window=20)}, 60, 3),
+}
 ONE_GPU = ("V2", "L1", "L1bench")
 
 
@@ -186,6 +193,8 @@ def client(m, srv, c, prompts, seed, tag, raw=""):
     if c.get("logprobs"): cmd += ["--logprobs", str(c["logprobs"])]
     if c.get("embed"): cmd += ["--embed"]
     if c.get("side"): cmd += [x for k, v in zip(("c", "batch", "new", "out"), c["side"]) for x in (f"--side-{k}", str(v))]
+    if c.get("side_rate"): cmd += ["--side-rate", str(c["side_rate"])]
+    if c.get("side_pause"): cmd += ["--side-pause", str(c["side_pause"])]
     if c.get("arrive"): cmd += ["--arrive", str(c["arrive"])]
     if raw: cmd += ["--raw", str(raw)]
     r = sp.run(cmd, capture_output=True, text=True, env=base_env(srv.gpus))

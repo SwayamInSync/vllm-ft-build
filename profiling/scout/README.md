@@ -29,6 +29,8 @@ The blocks are defined at the top of `runner.py`.
 | `B1` | all | Qwen2.5-7B-Instruct-1M | 100,000 cached tokens and a short new part |
 | `G4`, `G8` | all | Qwen3-0.6B | 64 prompts per request, with 4 and 8 API servers, and chats beside such requests |
 | `G7` | all | Qwen2.5-7B-Instruct-1M | 64 and 8 prompts per request, and plain requests |
+| `N1`, `N7` | all | Qwen3-0.6B, Qwen2.5-7B-Instruct-1M | Chats beside batch requests, and loads with large steps |
+| `N8` | all | Qwen2.5-7B-Instruct-1M | Chats beside batch requests: from clients that wait for their answers, and at a fixed rate, which is the same work on both sides |
 | `GE` | all | Qwen3-Embedding-0.6B | Embeddings, 64 texts per request |
 
 `B3` to `B5` use more models, which `mkmachine.py` does not list. Add them to its table first.
