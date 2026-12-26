@@ -40,7 +40,7 @@ Every change between stock vLLM 0.22.1 and our fork, in plain words. Started 22 
 3. A long prompt is hashed on a helper thread, so the engine keeps stepping (patch 8).
 4. The engine thread schedules it. No copy is made, only a reference is passed (patch 1).
 5. A separate model thread runs the step on the GPU (patch 7), with that GPU's own CUDA graphs and compiled code (patch 3).
-6. An output thread per GPU turns tokens into text with its own tokenizer and wakes the waiting API thread safely (patch 2).
+6. An output thread turns tokens into text with its own tokenizer and wakes the waiting API thread safely (patch 2). Every API thread has one for each GPU.
 
 ---
 
@@ -112,7 +112,7 @@ The batch prompts per second are the same in all three versions. Stock's rule fo
 
 | Part | What it does | Why | Measured effect | State | Where |
 |---|---|---|---|---|---|
-| FT-06 | **One output thread per GPU** turns tokens into text and logprobs, instead of the event loop | One Python loop could not keep up with two GPUs. A thread pool was tried first and lost to stock's layout on logprobs, about 30 against 44 req/s (FT-27) | In July it turned that loss into a lead in token gaps. Not measured alone since | on with two or more GPUs | commits 6, 51, 52; `v1/engine/ft_sharded_frontend.py` |
+| FT-06 | **One output thread per GPU, for each API thread,** turns tokens into text and logprobs, instead of the event loop | One Python loop could not keep up with two GPUs. A thread pool was tried first and lost to stock's layout on logprobs, about 30 against 44 req/s (FT-27) | In July it turned that loss into a lead in token gaps. Not measured alone since | on with two or more GPUs | commits 6, 51, 52; `v1/engine/ft_sharded_frontend.py` |
 | FT-13 | A lock around each request's pending output | An output thread and an API thread changed it at the same time, and the server crashed under load | — | on | commit 9; `output_processor.py` |
 | FT-14 | An API thread is no longer woken for output that is already gone | It then spun at full speed until the next token and blocked every other stream on that thread | Longest stall in a small test 51.9 → 1.4 ms. First token at LP20 with 128 requests: 24% sooner | on | commit 23; `output_processor.py` |
 | FT-16 | **Each output thread has its own tokenizer copy** | All threads borrowed tokenizers from one queue, once per token | +23.6% throughput at LP20, 256 requests | on | commits 12, 33; `tokenizers/hf.py` |
