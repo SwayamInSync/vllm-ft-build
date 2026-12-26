@@ -92,8 +92,8 @@ Run `build_ft.sh` without `--dev` again before measuring. The results are measur
 
 ## Known limits
 
-- At very high request rates garbage collection can stop the fork's server for seconds. Stock does not have this problem. It is the next thing to fix.
-- With one API thread and new, large pictures the fork is slower than stock, because one thread prepares all pictures.
+- Many clients that leave in the middle of an answer can make garbage collection stop the fork's server for seconds. Stock does not have this problem. The other cause, requests with several prompts, was fixed by patch 11.
+- With one API thread and new, large pictures the fork was slower than stock until patch 10. The fix has not been measured on an H200 yet.
 - Eager mode (`--enforce-eager`) is slower than stock.
 - With a mixture-of-experts model on several GPUs, stock couples the GPUs and uses another kernel than on one GPU. The fork's engines are independent and use the one-GPU kernel. Name this when comparing such runs.
 - Expert parallelism, Ray, micro-batching, KV transfer and KV offloading fall back to stock's process layout.
