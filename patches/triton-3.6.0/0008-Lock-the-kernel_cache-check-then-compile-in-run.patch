@@ -1,4 +1,4 @@
-From 90d4286d4790b13061cc08bbf3da66b12541cec0 Mon Sep 17 00:00:00 2001
+From 9d64ffa9a4742d6f79bc8bd6e406b37dab9660ae Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 14 Apr 2026 11:00:06 -0700
 Subject: [PATCH 08/14] Lock the kernel_cache check-then-compile in run()

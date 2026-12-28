@@ -1,4 +1,4 @@
-From 0c1fa4da1b37df8bdf722c2911573884bab8215c Mon Sep 17 00:00:00 2001
+From 825af4fa2407b1924d37be79a807bf3ccf781540 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 14 Apr 2026 10:33:37 -0700
 Subject: [PATCH 02/14] Serialize autotuner benchmarking per tuning key

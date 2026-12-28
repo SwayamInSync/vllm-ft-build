@@ -1,0 +1,171 @@
+From e67f3ae95585efe88b2c511abf70026d9fa29713 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:48:50 +0530
+Subject: [PATCH 14/14] Recover from failed launches, and keep locks out of
+ what torch pickles
+
+---
+ python/src/specialize.cc           | 23 +++++++-----------
+ python/triton/compiler/compiler.py | 38 +++++++++++++-----------------
+ python/triton/runtime/autotuner.py |  5 ++--
+ python/triton/runtime/jit.py       |  2 +-
+ 4 files changed, 28 insertions(+), 40 deletions(-)
+
+diff --git a/python/src/specialize.cc b/python/src/specialize.cc
+index ed2297dce..d76ad42db 100644
+--- a/python/src/specialize.cc
++++ b/python/src/specialize.cc
+@@ -36,9 +36,8 @@ static std::pair<py::object, py::object>
+ specialize_arg(PyObject *backend, PyObject *arg, bool is_const,
+                bool specialize_value, bool align);
+ 
+-static std::once_flag init_flag;
++static std::mutex init_mutex;
+ static std::atomic<bool> init_done{false};
+-static bool init_success = false;
+ 
+ static PyObject *constexpr_cls = nullptr;
+ static PyObject *jit_callable_cls = nullptr;
+@@ -155,23 +154,17 @@ bool init_globals() noexcept try {
+   return false;
+ }
+ 
+-// NOTE: std::call_once does not support re-entrant calls from within the
+-// callable. If init_globals() triggers a Python import that re-enters
+-// native_specialize_impl on the same thread, behavior is undefined. In
+-// practice this should not occur since triton.runtime.jit is already loaded
+-// before specialize is first called.
++// Returns false with a Python exception set. The next call tries again then.
+ bool ensure_init() {
+   if (init_done.load(std::memory_order_acquire))
+-    return init_success;
++    return true;
++  // A thread that waits must be detached, or it blocks a stop-the-world pause.
+   PyThreadState *tstate = PyEval_SaveThread();
+-  std::call_once(init_flag, [tstate]() {
+-    PyEval_RestoreThread(tstate);
+-    init_success = init_globals();
+-    init_done.store(true, std::memory_order_release);
+-    PyEval_SaveThread();
+-  });
++  std::lock_guard<std::mutex> lock(init_mutex);
+   PyEval_RestoreThread(tstate);
+-  return init_success;
++  if (!init_done.load(std::memory_order_relaxed) && init_globals())
++    init_done.store(true, std::memory_order_release);
++  return init_done.load(std::memory_order_relaxed);
+ }
+ 
+ std::pair<py::object, py::object> specialize_tensordesc(PyObject *arg,
+diff --git a/python/triton/compiler/compiler.py b/python/triton/compiler/compiler.py
+index 0be5bf5f2..b09c143a3 100644
+--- a/python/triton/compiler/compiler.py
++++ b/python/triton/compiler/compiler.py
+@@ -402,6 +402,11 @@ def _raise_error(err, *args, **kwargs):
+     raise copy.deepcopy(err)
+ 
+ 
++# Loading a kernel is rare, so all kernels share a lock. It is not part of the kernel,
++# because torch pickles a kernel by copying its __dict__. Hooks may launch kernels.
++_init_handles_lock = threading.RLock()
++
++
+ class CompiledKernel:
+ 
+     def __init__(self, src, metadata_group, hash):
+@@ -433,29 +438,17 @@ class CompiledKernel:
+         self.module = None
+         self.function = None
+         self._run = None
+-        self._init_lock = threading.Lock()
+-
+-    def __getstate__(self):
+-        state = self.__dict__.copy()
+-        # drop since threading.Lock is not picklable
+-        state["_init_lock"] = None
+-        return state
+-
+-    def __setstate__(self, state):
+-        self.__dict__.update(state)
+-        self._init_lock = threading.Lock()
+ 
+     def _init_handles(self):
+-        # `self._run` is the publish flag: set last on success, or set to a
+-        # raising partial on failure. Either way it serializes lazy init.
+-        if self._run is not None:
++        # Other threads read `_run` and `module` without the lock. `_run` is set once
++        # `function` is, and `module` last, so whoever sees one of them sees the rest.
++        if self.module is not None:
+             return
+-        with self._init_lock:
+-            self._init_handles_lock_held()
++        with _init_handles_lock:
++            if self.module is None:
++                self._load()
+ 
+-    def _init_handles_lock_held(self):
+-        if self._run is not None:
+-            return
++    def _load(self):
+         try:
+             device = driver.active.get_current_device()
+             launcher = driver.active.launcher_cls(self.src, self.metadata)
+@@ -476,7 +469,9 @@ class CompiledKernel:
+             warp_size = driver.active.get_current_target().warp_size
+             if self.metadata.num_warps * warp_size > n_max_threads:
+                 raise OutOfResources(self.metadata.num_warps * warp_size, n_max_threads, "threads")
+-        except BaseException as err:
++        except OutOfResources as err:
++            # Every launch will fail like this one. Other errors, for example a GPU that
++            # is out of memory, may be gone the next time.
+             # clone the exception object so that the one saved in the closure
+             # of the partial function below doesn't get assigned a stack trace
+             # after the subsequent raise. otherwise, the CompiledKernel instance
+@@ -484,13 +479,12 @@ class CompiledKernel:
+             # locals in the traceback via the exception instance in the closure.
+             self._run = functools.partial(_raise_error, copy.deepcopy(err))
+             raise
+-        # Success: populate handles first, publish self._run LAST.
+         self.n_regs = n_regs
+         self.n_spills = n_spills
+         self.n_max_threads = n_max_threads
+-        self.module = module
+         self.function = function
+         self._run = launcher
++        self.module = module
+         if knobs.runtime.kernel_load_end_hook is not None:
+             knobs.runtime.kernel_load_end_hook(module, function, self.name, self.metadata_group, self.hash)
+ 
+diff --git a/python/triton/runtime/autotuner.py b/python/triton/runtime/autotuner.py
+index c109e2409..033ea9ad3 100644
+--- a/python/triton/runtime/autotuner.py
++++ b/python/triton/runtime/autotuner.py
+@@ -230,9 +230,10 @@ class Autotuner(KernelInterface):
+                 if hasattr(arg, "dtype"):
+                     key_list.append(str(arg.dtype))
+             key = tuple(key_list)
+-            if key not in self.cache:
++            while key not in self.cache:
+                 # Per-key synchronization: only one thread benchmarks a
+-                # given tuning key. Other threads wait for the result.
++                # given tuning key. Other threads wait for the result. If
++                # it fails, the next one tries, and gets the real error.
+                 with self._cache_lock:
+                     event = self._key_events.get(key)
+                     if event is None and key not in self.cache:
+diff --git a/python/triton/runtime/jit.py b/python/triton/runtime/jit.py
+index 6857a962c..9cbd47f77 100644
+--- a/python/triton/runtime/jit.py
++++ b/python/triton/runtime/jit.py
+@@ -666,7 +666,7 @@ class JITFunction(JITCallable, KernelInterface[T]):
+         with self._compile_locks_lock:
+             lock = self._compile_locks.get(device)
+             if lock is None:
+-                lock = threading.Lock()
++                lock = threading.RLock()  # hooks may launch the function
+                 self._compile_locks[device] = lock
+             return lock
+ 
+-- 
+2.43.0
+

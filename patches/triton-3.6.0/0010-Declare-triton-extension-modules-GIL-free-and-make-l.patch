@@ -1,7 +1,7 @@
-From e102971d4bddb657c142ed63736ee32a44145f50 Mon Sep 17 00:00:00 2001
-From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+From e642510a8d618b2bb6eb3d02ba32555c0f0586a8 Mon Sep 17 00:00:00 2001
+From: ft <ft@localhost>
 Date: Tue, 15 Dec 2026 12:57:31 +0530
-Subject: [PATCH 11/14] Declare triton extension modules GIL-free and make lazy
+Subject: [PATCH 10/14] Declare triton extension modules GIL-free and make lazy
  CUDA function pointer caches atomic
 
 ---

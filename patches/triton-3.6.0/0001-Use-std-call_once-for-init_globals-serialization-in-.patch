@@ -1,4 +1,4 @@
-From f135bfc0db22916323472213e776db5fd7d9e5ad Mon Sep 17 00:00:00 2001
+From 73d6a89a5bd9f3c7b81f2adde77b3707a610c230 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Sat, 30 May 2026 08:11:15 -0700
 Subject: [PATCH 01/14] Use std::call_once for init_globals() serialization in

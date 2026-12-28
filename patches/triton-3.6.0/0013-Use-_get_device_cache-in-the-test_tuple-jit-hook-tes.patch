@@ -1,7 +1,7 @@
-From 99aea0668e3ff7a7adab91b7c833a498fd88991c Mon Sep 17 00:00:00 2001
-From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+From 9e123a7f1b103cabed0d6efe5578f4e76e0b1abe Mon Sep 17 00:00:00 2001
+From: ft <ft@localhost>
 Date: Tue, 15 Dec 2026 13:28:26 +0530
-Subject: [PATCH 14/14] Use _get_device_cache in the test_tuple jit hook test
+Subject: [PATCH 13/14] Use _get_device_cache in the test_tuple jit hook test
 
 ---
  python/test/unit/language/test_tuple.py | 2 +-

@@ -1,4 +1,4 @@
-From eaa816c79c482f1e124368cbee1578b63545c6ba Mon Sep 17 00:00:00 2001
+From a2228fd7adf96bf54ca94f693a62d1707c2105f9 Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 14 Apr 2026 10:42:53 -0700
 Subject: [PATCH 06/14] Serialize DriverConfig lazy init and

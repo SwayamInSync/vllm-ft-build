@@ -1,4 +1,4 @@
-From a46f6923b8b1837adeb0312baccc5c854b757eae Mon Sep 17 00:00:00 2001
+From 55034e495c51dc3e19c40fdbfd63da018672a32c Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 14 Apr 2026 11:00:26 -0700
 Subject: [PATCH 09/14] Take _hash_lock in _unsafe_update_src

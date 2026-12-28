@@ -1,4 +1,4 @@
-From 94c8d7a304e24b223aa47ea59f7e1cdebd0267f3 Mon Sep 17 00:00:00 2001
+From ecd780ccfa106f134cc1626931a276bf375db6ca Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 26 May 2026 09:42:39 -0700
 Subject: [PATCH 03/14] Lock CompiledKernel._init_handles, publish _run last

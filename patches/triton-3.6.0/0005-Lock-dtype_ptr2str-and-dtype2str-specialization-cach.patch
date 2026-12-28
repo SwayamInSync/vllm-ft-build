@@ -1,4 +1,4 @@
-From 28669bbc2fe7686212902c9b12baecb176f29643 Mon Sep 17 00:00:00 2001
+From 7e3362c5cead3f8e55e2995576bef065ecb1cada Mon Sep 17 00:00:00 2001
 From: Neil Schemenauer <nas@arctrix.com>
 Date: Tue, 26 May 2026 10:10:27 -0700
 Subject: [PATCH 05/14] Lock dtype_ptr2str and dtype2str specialization caches
