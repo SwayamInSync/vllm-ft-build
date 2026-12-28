@@ -8,9 +8,9 @@ git = lambda *a: subprocess.run(["git", "-C", str(TREE), *a], capture_output=Tru
 if git("status", "--porcelain"): bad.append("the fork has uncommitted changes")
 files = set(git("diff", "--name-only", BASE)) | set(git("ls-files", "--others", "--exclude-standard"))
 for f in sorted(files):  # a file counts as covered by its name, or by its last two parts when the name is common
-    p = Path(f); names = [str(Path(*p.parts[-2:]))] if p.name in ("__init__.py", "serving.py") else [p.name]
+    p = Path(f); names = [str(Path(*p.parts[-2:]))] if p.name in ("__init__.py", "server.py", "utils.py") else [p.name]
     if not any(n in log for n in names): bad.append(f"changed file not in the log: {f}")
-opts = set(re.findall(r"VLLM_FT_[A-Z_]+[A-Z]|VLLM_TRACE_OUTPUT_STAGES", "\n".join(git("grep", "-hoE", r"VLLM_FT_[A-Z_]+|VLLM_TRACE_OUTPUT_STAGES", "--", "vllm"))))
+opts = set(re.findall(r"VLLM_[A-Z_]+[A-Z]", "\n".join(l for l in git("diff", BASE, "--", "vllm/envs.py") if l.startswith("+"))))
 if extra := {o for o in opts if o not in log}: bad.append(f"options not in the log: {sorted(extra)}")
 for d in (x for x in PATCHES.iterdir() if x.is_dir() and x.name not in ("vllm", "triton")):  # dependencies; patches/triton belongs to the Docker build
     row = next((l for l in log.splitlines() if f"patches/{d.name}/`" in l), ""); n = len(list(d.glob("*.patch")))

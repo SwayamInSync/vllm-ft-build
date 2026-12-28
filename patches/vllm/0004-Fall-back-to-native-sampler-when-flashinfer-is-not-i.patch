@@ -22,7 +22,7 @@ Assisted-by: Claude
  1 file changed, 43 insertions(+), 23 deletions(-)
 
 diff --git a/vllm/v1/sample/ops/topk_topp_sampler.py b/vllm/v1/sample/ops/topk_topp_sampler.py
-index f07fa17a9..098ae63ad 100644
+index f07fa17a9d..098ae63ad5 100644
 --- a/vllm/v1/sample/ops/topk_topp_sampler.py
 +++ b/vllm/v1/sample/ops/topk_topp_sampler.py
 @@ -37,34 +37,54 @@ class TopKTopPSampler(nn.Module):

@@ -21,7 +21,7 @@ multi-process profiling is unchanged.
  1 file changed, 16 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index df58ff0c1..ecae71c61 100644
+index df58ff0c17..ecae71c61d 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -975,13 +975,27 @@ class AsyncLLM(EngineClient):

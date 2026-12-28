@@ -37,7 +37,7 @@ unset.
  3 files changed, 51 insertions(+), 9 deletions(-)
 
 diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
-index 6da3ec717..c63122e3b 100644
+index 6da3ec7178..c63122e3b0 100644
 --- a/vllm/compilation/breakable_cudagraph.py
 +++ b/vllm/compilation/breakable_cudagraph.py
 @@ -261,8 +261,15 @@ class BreakableCUDAGraphWrapper:
@@ -58,7 +58,7 @@ index 6da3ec717..c63122e3b 100644
  
      def __init__(
 diff --git a/vllm/compilation/cuda_graph.py b/vllm/compilation/cuda_graph.py
-index b63d86199..3ab3eaaac 100644
+index b63d861997..3ab3eaaac7 100644
 --- a/vllm/compilation/cuda_graph.py
 +++ b/vllm/compilation/cuda_graph.py
 @@ -170,9 +170,21 @@ class CUDAGraphWrapper:
@@ -86,7 +86,7 @@ index b63d86199..3ab3eaaac 100644
  
      def __init__(
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index 4234303be..d90afe6c5 100644
+index 4234303bec..d90afe6c56 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -6309,8 +6309,30 @@ class GPUModelRunner(

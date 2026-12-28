@@ -10,7 +10,7 @@ Subject: [PATCH] Patch 1: Give each engine its own compiled code when the
  2 files changed, 61 insertions(+), 16 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index 1a7e78d24..7974c96af 100644
+index 1a7e78d24e..7974c96af9 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -27,6 +27,7 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -65,7 +65,7 @@ index 1a7e78d24..7974c96af 100644
 +        assert [r.result() for r in running] == [("first", 1), ("second", 1)]
 +    assert Model.forward.__code__ is original
 diff --git a/vllm/compilation/wrapper.py b/vllm/compilation/wrapper.py
-index 5635fe03a..2cc9e200d 100644
+index 5635fe03ae..2cc9e200dd 100644
 --- a/vllm/compilation/wrapper.py
 +++ b/vllm/compilation/wrapper.py
 @@ -6,7 +6,7 @@ import sys

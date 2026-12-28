@@ -11,7 +11,7 @@ Subject: [PATCH] Patch 6: Make shared Python objects immortal when the engines
  create mode 100644 vllm/v1/engine/ft_immortal.py
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 3538ec972..5012b46bf 100644
+index 3538ec9722..5012b46bf8 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -247,6 +247,10 @@ class _InprocEnginePool:
@@ -27,7 +27,7 @@ index 3538ec972..5012b46bf 100644
                      target=self._run_engine_loop,
 diff --git a/vllm/v1/engine/ft_immortal.py b/vllm/v1/engine/ft_immortal.py
 new file mode 100644
-index 000000000..eebdcf4e0
+index 0000000000..eebdcf4e0e
 --- /dev/null
 +++ b/vllm/v1/engine/ft_immortal.py
 @@ -0,0 +1,133 @@

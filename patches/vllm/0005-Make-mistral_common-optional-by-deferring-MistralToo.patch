@@ -14,7 +14,7 @@ Assisted-by: Claude
  1 file changed, 3 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/tool_parsers/streaming.py b/vllm/tool_parsers/streaming.py
-index 7f6638dcb..53b3f06bb 100644
+index 7f6638dcb9..53b3f06bb8 100644
 --- a/vllm/tool_parsers/streaming.py
 +++ b/vllm/tool_parsers/streaming.py
 @@ -14,7 +14,6 @@ from vllm.entrypoints.openai.engine.protocol import (

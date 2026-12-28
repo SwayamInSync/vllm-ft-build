@@ -16,7 +16,7 @@ Add opt-in, shared-window spans for API/Core ZMQ and Core/Worker shared-memory t
  create mode 100644 vllm/profiler/ipc_trace.py
 
 diff --git a/vllm/distributed/device_communicators/shm_broadcast.py b/vllm/distributed/device_communicators/shm_broadcast.py
-index dc7e6d151..4d47885b9 100644
+index dc7e6d151a..4d47885b91 100644
 --- a/vllm/distributed/device_communicators/shm_broadcast.py
 +++ b/vllm/distributed/device_communicators/shm_broadcast.py
 @@ -30,6 +30,7 @@ import vllm.envs as envs
@@ -168,7 +168,7 @@ index dc7e6d151..4d47885b9 100644
      def broadcast_object(self, obj=None):
          if self._is_writer:
 diff --git a/vllm/entrypoints/serve/profile/api_router.py b/vllm/entrypoints/serve/profile/api_router.py
-index eeed6b45e..6091c79af 100644
+index eeed6b45ef..6091c79af1 100644
 --- a/vllm/entrypoints/serve/profile/api_router.py
 +++ b/vllm/entrypoints/serve/profile/api_router.py
 @@ -8,6 +8,7 @@ from fastapi.responses import Response
@@ -197,7 +197,7 @@ index eeed6b45e..6091c79af 100644
      return Response(status_code=200)
 diff --git a/vllm/profiler/ipc_trace.py b/vllm/profiler/ipc_trace.py
 new file mode 100644
-index 000000000..ba7ac13dd
+index 0000000000..ba7ac13dd1
 --- /dev/null
 +++ b/vllm/profiler/ipc_trace.py
 @@ -0,0 +1,468 @@
@@ -670,7 +670,7 @@ index 000000000..ba7ac13dd
 +    tracer = _get_tracer()
 +    return None if tracer is None else tracer.flush()
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index c9503e46d..890791724 100644
+index c9503e46dd..890791724b 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -31,6 +31,7 @@ from vllm.logger import init_logger
@@ -956,7 +956,7 @@ index c9503e46d..890791724 100644
                      ref = outputs if len(buffers) > 1 else None
                      pending.appendleft((tracker, ref, buffer))
 diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
-index c26380e6e..167ec2739 100644
+index c26380e6e1..167ec27391 100644
 --- a/vllm/v1/engine/core_client.py
 +++ b/vllm/v1/engine/core_client.py
 @@ -24,6 +24,7 @@ from vllm.config import VllmConfig
@@ -1094,7 +1094,7 @@ index c26380e6e..167ec2739 100644
      async def pause_scheduler_async(
          self, mode: PauseMode = "abort", clear_cache: bool = True
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 0d2388e0d..91e9bef52 100644
+index 0d2388e0d4..91e9bef52e 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -21,6 +21,7 @@ from vllm.outputs import (
@@ -1141,7 +1141,7 @@ index 0d2388e0d..91e9bef52 100644
      # ------------------------------------------------------------------
      # Free-threaded batch output processing
 diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
-index db21d7cee..71d33066e 100644
+index db21d7cee7..71d33066e7 100644
 --- a/vllm/v1/executor/multiproc_executor.py
 +++ b/vllm/v1/executor/multiproc_executor.py
 @@ -43,6 +43,7 @@ from vllm.distributed.parallel_state import (

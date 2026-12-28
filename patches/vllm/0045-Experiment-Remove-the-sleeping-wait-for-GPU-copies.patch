@@ -8,7 +8,7 @@ Subject: [PATCH] Experiment: Remove the sleeping wait for GPU copies
  1 file changed, 2 insertions(+), 23 deletions(-)
 
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index f90f2b0fa..17f4a4aef 100644
+index f90f2b0fac..17f4a4aef4 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -4,7 +4,6 @@

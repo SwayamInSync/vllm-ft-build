@@ -8,7 +8,7 @@ Subject: [PATCH] Cleanup: Remove the late import of mistral_common
  1 file changed, 1 insertion(+), 3 deletions(-)
 
 diff --git a/vllm/tool_parsers/streaming.py b/vllm/tool_parsers/streaming.py
-index 53b3f06bb..7f6638dcb 100644
+index 53b3f06bb8..7f6638dcb9 100644
 --- a/vllm/tool_parsers/streaming.py
 +++ b/vllm/tool_parsers/streaming.py
 @@ -14,6 +14,7 @@ from vllm.entrypoints.openai.engine.protocol import (

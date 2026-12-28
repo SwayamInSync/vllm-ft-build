@@ -10,7 +10,7 @@ Subject: [PATCH] Patch 1: Count in-process engines when choosing the picture
  2 files changed, 28 insertions(+), 3 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index b6e1b40b7..dd8509b48 100644
+index b6e1b40b77..dd8509b483 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -13,6 +13,7 @@ import pytest
@@ -43,7 +43,7 @@ index b6e1b40b7..dd8509b48 100644
 +    )
 +    assert MULTIMODAL_REGISTRY._get_cache_type(config) == cache
 diff --git a/vllm/multimodal/registry.py b/vllm/multimodal/registry.py
-index 6fdae4708..6c18f07c0 100644
+index 6fdae47083..6c18f07c06 100644
 --- a/vllm/multimodal/registry.py
 +++ b/vllm/multimodal/registry.py
 @@ -1,5 +1,6 @@

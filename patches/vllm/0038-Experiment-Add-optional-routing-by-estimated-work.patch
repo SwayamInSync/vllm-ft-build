@@ -9,7 +9,7 @@ Subject: [PATCH] Experiment: Add optional routing by estimated work
  2 files changed, 285 insertions(+), 10 deletions(-)
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 3b0ab365d..c9a6e72c6 100644
+index 3b0ab365d5..c9a6e72c6a 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -141,6 +141,9 @@ class _Engine:
@@ -379,7 +379,7 @@ index 3b0ab365d..c9a6e72c6 100644
          if not request_ids:
              return
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 8714cf007..72cbe1baa 100644
+index 8714cf0077..72cbe1baaa 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -85,11 +85,23 @@ class ShardedOutputProcessor:

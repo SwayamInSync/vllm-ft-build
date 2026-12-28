@@ -9,7 +9,7 @@ Subject: [PATCH] Patch 8: Hash long prompts on helper threads
  2 files changed, 125 insertions(+), 56 deletions(-)
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 78b21467f..3b0ab365d 100644
+index 78b21467fe..3b0ab365d5 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -48,6 +48,7 @@ import os
@@ -348,7 +348,7 @@ index 78b21467f..3b0ab365d 100644
  
      async def reset_prefix_cache_async(self) -> None:
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 7cd97473d..5ad7b287a 100644
+index 7cd97473df..5ad7b287ad 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -808,8 +808,10 @@ class EngineCore:

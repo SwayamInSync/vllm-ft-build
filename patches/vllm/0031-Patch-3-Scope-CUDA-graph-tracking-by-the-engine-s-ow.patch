@@ -8,7 +8,7 @@ Subject: [PATCH] Patch 3: Scope CUDA graph tracking by the engine's own device
  1 file changed, 6 insertions(+), 4 deletions(-)
 
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index d90afe6c5..f90f2b0fa 100644
+index d90afe6c56..f90f2b0fac 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -6313,11 +6313,13 @@ class GPUModelRunner(

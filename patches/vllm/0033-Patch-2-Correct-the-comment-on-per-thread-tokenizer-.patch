@@ -8,7 +8,7 @@ Subject: [PATCH] Patch 2: Correct the comment on per-thread tokenizer copies
  1 file changed, 9 insertions(+), 9 deletions(-)
 
 diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
-index 225cd22d8..20b867028 100644
+index 225cd22d8f..20b8670289 100644
 --- a/vllm/tokenizers/hf.py
 +++ b/vllm/tokenizers/hf.py
 @@ -50,15 +50,15 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):

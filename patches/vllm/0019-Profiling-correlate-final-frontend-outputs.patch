@@ -14,7 +14,7 @@ completion validation for both stock multiprocess and FT in-process traces.
  1 file changed, 19 insertions(+)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 91e9bef52..33eff6b94 100644
+index 91e9bef52e..33eff6b94c 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -698,6 +698,25 @@ class OutputProcessor:

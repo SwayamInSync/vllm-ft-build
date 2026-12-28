@@ -9,7 +9,7 @@ Subject: [PATCH] Patch 2: Store the cached token count before a request's
  1 file changed, 24 insertions(+), 16 deletions(-)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 268514037..cb57ae625 100644
+index 2685140378..cb57ae6255 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -532,11 +532,13 @@ class OutputProcessor:

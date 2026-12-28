@@ -9,7 +9,7 @@ Add opt-in live spans around stats, detokenization, logprob conversion, RequestO
  1 file changed, 86 insertions(+), 38 deletions(-)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 33eff6b94..179d7d88e 100644
+index 33eff6b94c..179d7d88ec 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -69,6 +69,11 @@ class _NullCtx:

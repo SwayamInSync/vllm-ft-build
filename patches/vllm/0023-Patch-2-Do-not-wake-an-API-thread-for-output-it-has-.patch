@@ -9,7 +9,7 @@ Subject: [PATCH] Patch 2: Do not wake an API thread for output it has already
  1 file changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index aff225655..7cacf173d 100644
+index aff225655b..7cacf173d6 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -145,7 +145,13 @@ class RequestOutputCollector:

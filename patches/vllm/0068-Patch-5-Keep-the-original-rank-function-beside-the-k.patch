@@ -1,0 +1,199 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:38:21 +0530
+Subject: [PATCH] Patch 5: Keep the original rank function beside the kernel
+ for free-threaded Python
+
+---
+ .../sample/test_batched_count_greater_than.py | 22 +++++-
+ vllm/v1/sample/ops/logprobs.py                | 72 ++++++++++---------
+ vllm/v1/sample/sampler.py                     |  6 +-
+ 3 files changed, 63 insertions(+), 37 deletions(-)
+
+diff --git a/tests/v1/sample/test_batched_count_greater_than.py b/tests/v1/sample/test_batched_count_greater_than.py
+index c9ace93c69..1b2ae1b707 100644
+--- a/tests/v1/sample/test_batched_count_greater_than.py
++++ b/tests/v1/sample/test_batched_count_greater_than.py
+@@ -3,10 +3,12 @@
+ """Test that batched_count_greater_than does not trigger 0/1 specialization
+ recompiles when batch_size varies."""
+ 
++import pytest
+ import torch
+ 
+ from vllm.platforms import current_platform
+-from vllm.v1.sample.ops.logprobs import batched_count_greater_than
++from vllm.v1.sample.ops import logprobs
++from vllm.v1.sample.ops.logprobs import batched_count_greater_than, count_greater_than
+ from vllm.v1.sample.sampler import Sampler
+ 
+ DEVICE = current_platform.device_type
+@@ -21,7 +23,7 @@ def test_batched_count_greater_than_correctness():
+     torch.testing.assert_close(result, expected)
+ 
+ 
+-def test_gather_logprobs_no_recompile():
++def test_gather_logprobs_no_recompile(monkeypatch):
+     """Sampler.gather_logprobs with batch_size=1 then 2 must not recompile.
+ 
+     This guards against 0/1 specialization: dynamo normally specializes on
+@@ -29,6 +31,7 @@ def test_gather_logprobs_no_recompile():
+     The mark_unbacked calls in gather_logprobs prevent this.
+     """
+     torch._dynamo.reset()
++    monkeypatch.setattr(logprobs, "_FREE_THREADED", False)
+ 
+     compile_count = 0
+     orig_backend = current_platform.simple_compile_backend
+@@ -89,3 +92,18 @@ def test_gather_logprobs_no_recompile():
+         logprobs_module.batched_count_greater_than = orig_fn
+         sampler_module.batched_count_greater_than = orig_fn
+         torch._dynamo.reset()
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
++@pytest.mark.parametrize("shape", [(1, 1), (3, 100), (7, 8192), (2, 151936), (0, 50)])
++def test_count_greater_than_gives_the_same(monkeypatch, shape, dtype):
++    # Also the kernel for free-threaded Python, where there is a GPU.
++    monkeypatch.setattr(logprobs, "_FREE_THREADED", True)
++    x = torch.randn(shape, device=DEVICE, dtype=dtype).round(decimals=1)  # with ties
++    x[:, ::7] = float("-inf")
++    x[:, 5::11] = float("inf")
++    values = x.gather(-1, torch.randint(shape[1], (shape[0], 1), device=DEVICE))
++    expected = (x >= values).sum(-1)
++    assert torch.equal(count_greater_than(x, values), expected)
++    # Rows that do not follow each other in memory
++    assert torch.equal(count_greater_than(x[::2], values[::2]), expected[::2])
+diff --git a/vllm/v1/sample/ops/logprobs.py b/vllm/v1/sample/ops/logprobs.py
+index 1f922eeddf..ae3e7c3c0e 100644
+--- a/vllm/v1/sample/ops/logprobs.py
++++ b/vllm/v1/sample/ops/logprobs.py
+@@ -2,57 +2,65 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ """Some utilities for logprobs, including logits."""
+ 
+-import sys
++import sysconfig
+ 
+ import torch
+ 
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+ 
+-# Every call into a torch.compile'd function installs and removes Dynamo's
+-# interpreter-wide frame evaluator, and free-threaded CPython stops all threads
+-# for each change. Free-threaded builds count with a plain Triton kernel instead.
+-_FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
++_FREE_THREADED = bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
+ 
+ if HAS_TRITON:
+ 
+     @triton.jit
+-    def _count_ge_kernel(
+-        x_ptr, v_ptr, out_ptr, n_cols, stride_xr, stride_xc, stride_vr, BLOCK: tl.constexpr
++    def _count_greater_than_kernel(
++        output_ptr,
++        x_ptr,
++        x_stride,
++        values_ptr,
++        values_stride,
++        num_columns,
++        BLOCK_SIZE: tl.constexpr,
+     ):
+         row = tl.program_id(0).to(tl.int64)
+-        v = tl.load(v_ptr + row * stride_vr)
+-        acc = tl.zeros([BLOCK], dtype=tl.int32)
+-        for start in range(0, n_cols, BLOCK):
+-            offs = start + tl.arange(0, BLOCK)
+-            mask = offs < n_cols
+-            xv = tl.load(x_ptr + row * stride_xr + offs * stride_xc, mask=mask, other=0.0)
+-            acc += ((xv >= v) & mask).to(tl.int32)
+-        tl.store(out_ptr + row, tl.sum(acc, axis=0).to(tl.int64))
++        x_row_ptr = x_ptr + row * x_stride
++        value = tl.load(values_ptr + row * values_stride)
++        count = 0
++        for start in range(0, num_columns, BLOCK_SIZE):
++            offsets = start + tl.arange(0, BLOCK_SIZE)
++            in_row = offsets < num_columns
++            x = tl.load(x_row_ptr + offsets, mask=in_row, other=0.0)
++            count += tl.sum(((x >= value) & in_row).to(tl.int32))
++        tl.store(output_ptr + row, count)
+ 
+ 
+-def _batched_count_ge_triton(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+-    out = torch.empty(x.shape[0], dtype=torch.int64, device=x.device)
+-    if x.shape[0]:
+-        _count_ge_kernel[(x.shape[0],)](
+-            x, values, out, x.shape[1], x.stride(0), x.stride(1), values.stride(0),
+-            BLOCK=1024,
+-        )
+-    return out
++def count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
++    """`batched_count_greater_than` for code that several threads can run.
+ 
++    Every call into a function that `torch.compile` made installs a frame evaluator for
++    the whole interpreter and removes it again. Free-threaded Python stops all threads
++    each time. https://github.com/pytorch/pytorch/pull/209595 removes the reason for
++    this kernel, which gives the same result."""
++    if not (_FREE_THREADED and HAS_TRITON and x.is_cuda and x.stride(1) == 1):
++        return batched_count_greater_than(x, values)
+ 
+-def batched_count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+-    if _FREE_THREADED and HAS_TRITON and x.is_cuda:
+-        assert x.dim() == 2 and values.shape == (x.shape[0], 1)
+-        assert values.dtype == x.dtype
+-        return _batched_count_ge_triton(x, values)
+-    return _batched_count_greater_than_compiled(x, values)
++    counts = torch.empty(x.shape[0], dtype=torch.int64, device=x.device)
++    if x.shape[0] > 0:
++        _count_greater_than_kernel[(x.shape[0],)](
++            counts,
++            x,
++            x.stride(0),
++            values,
++            values.stride(0),
++            x.shape[1],
++            BLOCK_SIZE=8192,
++        )
++    return counts
+ 
+ 
+ @torch.compile(backend=current_platform.simple_compile_backend)
+-def _batched_count_greater_than_compiled(
+-    x: torch.Tensor, values: torch.Tensor
+-) -> torch.Tensor:
++def batched_count_greater_than(x: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
+     """
+     Counts elements in each row of x that are greater than the corresponding
+     value in values.  Use torch.compile to generate an optimized kernel for
+diff --git a/vllm/v1/sample/sampler.py b/vllm/v1/sample/sampler.py
+index 9ac3821a32..eaef8d6ca5 100644
+--- a/vllm/v1/sample/sampler.py
++++ b/vllm/v1/sample/sampler.py
+@@ -10,7 +10,7 @@ from vllm.utils.platform_utils import is_pin_memory_available
+ from vllm.v1.outputs import LogprobsTensors, SamplerOutput
+ from vllm.v1.sample.metadata import SamplingMetadata
+ from vllm.v1.sample.ops.bad_words import apply_bad_words
+-from vllm.v1.sample.ops.logprobs import batched_count_greater_than
++from vllm.v1.sample.ops.logprobs import count_greater_than
+ from vllm.v1.sample.ops.penalties import apply_all_penalties
+ from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
+ 
+@@ -211,7 +211,7 @@ class Sampler(nn.Module):
+         # compiled batched_count_greater_than. See gather_logprobs for context.
+         torch._dynamo.decorators.mark_unbacked(logprobs, 0)
+         torch._dynamo.decorators.mark_unbacked(sampled_logprobs, 0)
+-        token_ranks = batched_count_greater_than(logprobs, sampled_logprobs)
++        token_ranks = count_greater_than(logprobs, sampled_logprobs)
+ 
+         return LogprobsTensors(
+             logprob_token_ids=token_ids_tensor.to(torch.int32),
+@@ -339,7 +339,7 @@ class Sampler(nn.Module):
+         # batch_size transitions from 1 to >=2.
+         torch._dynamo.decorators.mark_unbacked(logprobs, 0)
+         torch._dynamo.decorators.mark_unbacked(token_logprobs, 0)
+-        token_ranks = batched_count_greater_than(logprobs, token_logprobs)
++        token_ranks = count_greater_than(logprobs, token_logprobs)
+ 
+         # Concatenate together with the topk.
+         indices = torch.cat((token_ids, topk_indices), dim=1)

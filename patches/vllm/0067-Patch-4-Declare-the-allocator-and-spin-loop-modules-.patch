@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:38:21 +0530
+Subject: [PATCH] Patch 4: Declare the allocator and spin loop modules, and
+ keep the allocator's errors per thread
+
+---
+ csrc/cumem_allocator.cpp                       | 10 ++++++++--
+ csrc/spinloop.cpp                              |  4 ++++
+ vllm/model_executor/warmup/deep_gemm_warmup.py |  3 ++-
+ 3 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/csrc/cumem_allocator.cpp b/csrc/cumem_allocator.cpp
+index 0b720d356e..19896acf40 100644
+--- a/csrc/cumem_allocator.cpp
++++ b/csrc/cumem_allocator.cpp
+@@ -56,9 +56,11 @@ extern "C" {
+ 
+ #include <sys/types.h>
+ 
+-char error_msg[10240];  // 10KB buffer to store error messages
++// Each thread has its own error: the engines of a process can use their GPUs at
++// the same time.
++thread_local char error_msg[10240];  // 10KB buffer to store error messages
+ CUresult no_error = CUresult(0);
+-CUresult error_code = no_error;  // store error code
++thread_local CUresult error_code = no_error;  // store error code
+ 
+ #define CUDA_CHECK(condition)                                           \
+   do {                                                                  \
+@@ -748,6 +750,10 @@ PyMODINIT_FUNC PyInit_cumem_allocator(void) {
+   if (!module) {
+     return NULL;
+   }
++#ifdef Py_GIL_DISABLED
++  // The callbacks are set once, at the start, and only read afterwards.
++  PyUnstable_Module_SetGIL(module, Py_MOD_GIL_NOT_USED);
++#endif
+   return module;
+ }
+ }  // extern "C"
+diff --git a/csrc/spinloop.cpp b/csrc/spinloop.cpp
+index c29e48a5f0..461e6b1cb6 100644
+--- a/csrc/spinloop.cpp
++++ b/csrc/spinloop.cpp
+@@ -197,6 +197,10 @@ PyMODINIT_FUNC PyInit_spinloop(void) {
+     if (state != NULL) {
+       determine_cpu_support(state);
+     }
++#ifdef Py_GIL_DISABLED
++    // The state does not change any more.
++    PyUnstable_Module_SetGIL(m, Py_MOD_GIL_NOT_USED);
++#endif
+   }
+   return m;
+ }
+diff --git a/vllm/model_executor/warmup/deep_gemm_warmup.py b/vllm/model_executor/warmup/deep_gemm_warmup.py
+index 9b11d1df85..41936bd149 100644
+--- a/vllm/model_executor/warmup/deep_gemm_warmup.py
++++ b/vllm/model_executor/warmup/deep_gemm_warmup.py
+@@ -133,7 +133,6 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
+ 
+     # FIXME: this logic is brittle and incorrect - since we
+     # could use DeepGEMM with for than just Fp8LinearMethod
+-    block_size = get_mk_alignment_for_contiguous_layout()[0]
+     if not (
+         isinstance(module, LinearBase)
+         and isinstance(module.quant_method, Fp8LinearMethod)
+@@ -143,6 +142,8 @@ def _fp8_linear_may_use_deep_gemm(module: torch.nn.Module) -> bool:
+     ):
+         return False
+ 
++    # Loads DeepGEMM, which models without such layers do not need.
++    block_size = get_mk_alignment_for_contiguous_layout()[0]
+     w, _, block_sizes = _extract_data_from_linear_base_module(module)
+     return (
+         block_sizes == get_mk_alignment_for_contiguous_layout()

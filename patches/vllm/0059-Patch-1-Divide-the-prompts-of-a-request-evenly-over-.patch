@@ -12,7 +12,7 @@ Subject: [PATCH] Patch 1: Divide the prompts of a request evenly over the
  4 files changed, 103 insertions(+), 10 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index 8f1d1d04f..d5d488632 100644
+index 8f1d1d04f0..d5d4886325 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -33,7 +33,8 @@ from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
@@ -93,7 +93,7 @@ index 8f1d1d04f..d5d488632 100644
      params = SimpleNamespace(mode="score_doc", query_key="query")
      request = make_request("a", 4)
 diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
-index afc9593cf..5a5d8efac 100644
+index afc9593cfe..5a5d8efacb 100644
 --- a/vllm/entrypoints/openai/api_server.py
 +++ b/vllm/entrypoints/openai/api_server.py
 @@ -257,6 +257,11 @@ def build_app(
@@ -109,7 +109,7 @@ index afc9593cf..5a5d8efac 100644
      app.exception_handler(RequestValidationError)(validation_exception_handler)
      app.exception_handler(EngineGenerateError)(engine_error_handler)
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 9d62f8c5e..ffe0f4f27 100644
+index 9d62f8c5ef..ffe0f4f274 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -25,10 +25,11 @@ Single engine (``VLLM_FT_INPROC_ENGINES=1``):
@@ -178,7 +178,7 @@ index 9d62f8c5e..ffe0f4f27 100644
      def _dispatch_outputs(
          self,
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 31050cba4..93805f092 100644
+index 31050cba49..93805f0927 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -86,10 +86,10 @@ class ShardedOutputProcessor:

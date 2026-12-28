@@ -9,7 +9,7 @@ Subject: [PATCH] Patch 5: Count token ranks with a Triton kernel on
  1 file changed, 45 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/v1/sample/ops/logprobs.py b/vllm/v1/sample/ops/logprobs.py
-index 9cdcfa456..1f922eedd 100644
+index 9cdcfa456a..1f922eeddf 100644
 --- a/vllm/v1/sample/ops/logprobs.py
 +++ b/vllm/v1/sample/ops/logprobs.py
 @@ -2,13 +2,57 @@

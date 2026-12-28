@@ -20,7 +20,7 @@ set is still marshalled onto the loop thread and is never done while holding the
  1 file changed, 62 insertions(+), 24 deletions(-)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index cf4eb7721..0d2388e0d 100644
+index cf4eb7721e..0d2388e0d4 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -3,6 +3,7 @@

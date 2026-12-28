@@ -27,7 +27,7 @@ primitive alongside the existing dump_json.
  2 files changed, 146 insertions(+), 49 deletions(-)
 
 diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
-index 3096fbbbb..b8b8277f8 100644
+index 3096fbbbb1..b8b8277f82 100644
 --- a/vllm/entrypoints/openai/completion/serving.py
 +++ b/vllm/entrypoints/openai/completion/serving.py
 @@ -2,6 +2,7 @@
@@ -237,7 +237,7 @@ index 3096fbbbb..b8b8277f8 100644
          self,
          token_ids: GenericSequence[int],
 diff --git a/vllm/entrypoints/openai/ft_serialize.py b/vllm/entrypoints/openai/ft_serialize.py
-index 4a11167bd..d3819bf52 100644
+index 4a11167bd6..d3819bf527 100644
 --- a/vllm/entrypoints/openai/ft_serialize.py
 +++ b/vllm/entrypoints/openai/ft_serialize.py
 @@ -22,11 +22,14 @@ import asyncio

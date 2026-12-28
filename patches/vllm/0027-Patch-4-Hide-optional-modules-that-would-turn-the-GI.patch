@@ -11,7 +11,7 @@ Subject: [PATCH] Patch 4: Hide optional modules that would turn the GIL back
  create mode 100644 vllm/ft_gil_guard.py
 
 diff --git a/vllm/__init__.py b/vllm/__init__.py
-index 968d1a143..aa375f6e7 100644
+index 968d1a143b..aa375f6e73 100644
 --- a/vllm/__init__.py
 +++ b/vllm/__init__.py
 @@ -5,6 +5,7 @@
@@ -24,7 +24,7 @@ index 968d1a143..aa375f6e7 100644
  
 diff --git a/vllm/ft_gil_guard.py b/vllm/ft_gil_guard.py
 new file mode 100644
-index 000000000..b298c965d
+index 0000000000..b298c965de
 --- /dev/null
 +++ b/vllm/ft_gil_guard.py
 @@ -0,0 +1,18 @@

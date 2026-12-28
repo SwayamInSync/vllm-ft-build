@@ -10,7 +10,7 @@ Subject: [PATCH] Patch 1: Allow any number of engines with several API threads
  3 files changed, 15 insertions(+), 10 deletions(-)
 
 diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
-index 4fabeafe8..708ff1453 100644
+index 4fabeafe83..708ff14537 100644
 --- a/vllm/entrypoints/openai/ft_threaded_api_server.py
 +++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
 @@ -108,8 +108,6 @@ def run_ft_threaded_api_server(args, **uvicorn_kwargs) -> None:
@@ -23,7 +23,7 @@ index 4fabeafe8..708ff1453 100644
          raise ValueError("threaded frontend research mode requires --disable-log-stats")
      if getattr(args, "enable_server_load_tracking", False):
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 02636ee70..8714cf007 100644
+index 02636ee703..8714cf0077 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -30,7 +30,10 @@ from __future__ import annotations
@@ -58,7 +58,7 @@ index 02636ee70..8714cf007 100644
              self._req_shard[request.request_id] = idx
          return idx
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 7cacf173d..268514037 100644
+index 7cacf173d6..2685140378 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -45,10 +45,15 @@ from vllm.v1.metrics.stats import (

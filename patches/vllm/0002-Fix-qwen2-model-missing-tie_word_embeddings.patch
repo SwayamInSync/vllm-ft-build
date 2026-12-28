@@ -8,7 +8,7 @@ Subject: [PATCH] Fix qwen2 model, missing 'tie_word_embeddings'
  1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/model_executor/models/qwen2.py b/vllm/model_executor/models/qwen2.py
-index b83fedc70..a2206b2e0 100644
+index b83fedc70d..a2206b2e0b 100644
 --- a/vllm/model_executor/models/qwen2.py
 +++ b/vllm/model_executor/models/qwen2.py
 @@ -519,7 +519,11 @@ class Qwen2ForCausalLM(

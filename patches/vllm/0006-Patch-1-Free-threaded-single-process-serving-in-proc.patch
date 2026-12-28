@@ -30,7 +30,7 @@ Measured (2x RTX 2060, logprobs=20): throughput parity with multi-process
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
 new file mode 100644
-index 000000000..d85955ea1
+index 0000000000..d85955ea1b
 --- /dev/null
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -0,0 +1,550 @@
@@ -585,7 +585,7 @@ index 000000000..d85955ea1
 +            return self._unsupported(name)
 +        raise AttributeError(name)
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 419e15163..df58ff0c1 100644
+index 419e15163a..df58ff0c17 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -143,14 +143,53 @@ class AsyncLLM(EngineClient):
@@ -713,7 +713,7 @@ index 419e15163..df58ff0c1 100644
          engine_core = self.engine_core
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
 new file mode 100644
-index 000000000..ec2501091
+index 0000000000..ec25010919
 --- /dev/null
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -0,0 +1,170 @@
@@ -888,7 +888,7 @@ index 000000000..ec2501091
 +        for t in self._threads:
 +            t.join(timeout=2.0)
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index e1032cfd1..cf4eb7721 100644
+index e1032cfd1f..cf4eb7721e 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -2,8 +2,10 @@

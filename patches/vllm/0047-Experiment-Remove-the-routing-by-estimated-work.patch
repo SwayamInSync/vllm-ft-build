@@ -10,7 +10,7 @@ Subject: [PATCH] Experiment: Remove the routing by estimated work
  3 files changed, 13 insertions(+), 293 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index dd8509b48..bbb2d94d8 100644
+index dd8509b483..bbb2d94d8f 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -67,7 +67,6 @@ def pool():
@@ -46,7 +46,7 @@ index dd8509b48..bbb2d94d8 100644
  
  
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index c9a6e72c6..3b0ab365d 100644
+index c9a6e72c6a..3b0ab365d5 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -141,9 +141,6 @@ class _Engine:
@@ -416,7 +416,7 @@ index c9a6e72c6..3b0ab365d 100644
          if not request_ids:
              return
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 72cbe1baa..8714cf007 100644
+index 72cbe1baaa..8714cf0077 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -85,23 +85,11 @@ class ShardedOutputProcessor:

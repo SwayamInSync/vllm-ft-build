@@ -12,7 +12,7 @@ Add request-correlated reference-handoff spans and a single process-wide CPU+CUD
  4 files changed, 201 insertions(+), 89 deletions(-)
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 11b9a3ff1..67a682bf6 100644
+index 11b9a3ff17..67a682bf66 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -54,6 +54,7 @@ from typing import Any
@@ -291,7 +291,7 @@ index 11b9a3ff1..67a682bf6 100644
              raise item
          return item
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index fdcbe484c..36f2d3f72 100644
+index fdcbe484c7..36f2d3f725 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -214,20 +214,40 @@ class AsyncLLM(EngineClient):
@@ -380,7 +380,7 @@ index fdcbe484c..36f2d3f72 100644
  
      async def reset_mm_cache(self) -> None:
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index 890791724..f7403bd82 100644
+index 890791724b..f7403bd82b 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1510,16 +1510,24 @@ class EngineCoreProc(EngineCore):
@@ -420,7 +420,7 @@ index 890791724..f7403bd82 100644
      def process_output_sockets(
          self, output_paths: list[str], coord_output_path: str | None, engine_index: int
 diff --git a/vllm/v1/engine/core_client.py b/vllm/v1/engine/core_client.py
-index 167ec2739..26c14400f 100644
+index 167ec27391..26c14400f5 100644
 --- a/vllm/v1/engine/core_client.py
 +++ b/vllm/v1/engine/core_client.py
 @@ -1074,6 +1074,7 @@ class AsyncMPClient(MPClient):

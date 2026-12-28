@@ -9,7 +9,7 @@ Keep the original serial output routine unchanged when detailed stage tracing is
  1 file changed, 127 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index 179d7d88e..aff225655 100644
+index 179d7d88ec..aff225655b 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -697,12 +697,18 @@ class OutputProcessor:

@@ -12,7 +12,7 @@ Subject: [PATCH] Experiment: Remove the thread pool for building streamed
  delete mode 100644 vllm/entrypoints/openai/ft_serialize.py
 
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index 71860d7c0..8f6d76d78 100644
+index 71860d7c06..8f6d76d785 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
 @@ -23,7 +23,6 @@ from vllm.entrypoints.chat_utils import (
@@ -36,7 +36,7 @@ index 71860d7c0..8f6d76d78 100644
  
              # once the final token is handled, if stream_options.include_usage
 diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
-index b8b8277f8..f393954e2 100644
+index b8b8277f82..f393954e2a 100644
 --- a/vllm/entrypoints/openai/completion/serving.py
 +++ b/vllm/entrypoints/openai/completion/serving.py
 @@ -2,7 +2,6 @@
@@ -252,7 +252,7 @@ index b8b8277f8..f393954e2 100644
          token_ids: GenericSequence[int],
 diff --git a/vllm/entrypoints/openai/ft_serialize.py b/vllm/entrypoints/openai/ft_serialize.py
 deleted file mode 100644
-index d3819bf52..000000000
+index d3819bf527..0000000000
 --- a/vllm/entrypoints/openai/ft_serialize.py
 +++ /dev/null
 @@ -1,80 +0,0 @@

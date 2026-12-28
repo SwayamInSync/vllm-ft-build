@@ -8,7 +8,7 @@ Subject: [PATCH] Patch 3: Capture CUDA graphs on the engine's own stream
  1 file changed, 6 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index c7a7ffe44..90350b672 100644
+index c7a7ffe442..90350b672b 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -22,6 +22,7 @@ from vllm.logger import init_logger

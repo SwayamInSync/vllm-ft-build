@@ -11,7 +11,7 @@ Subject: [PATCH] Patch 1: Let a request choose its engine
  4 files changed, 21 insertions(+), 6 deletions(-)
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 5012b46bf..78b21467f 100644
+index 5012b46bf8..78b21467fe 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -57,6 +57,7 @@ from vllm.logger import init_logger
@@ -72,7 +72,7 @@ index 5012b46bf..78b21467f 100644
      def get_request_engine(self, request_id: str) -> int | None:
          return self._pool.request_engine(self.client_index, request_id)
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 34ff75c41..397754e32 100644
+index 34ff75c414..397754e326 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -253,6 +253,7 @@ class AsyncLLM(EngineClient):
@@ -84,7 +84,7 @@ index 34ff75c41..397754e32 100644
              self.engine_core = EngineCoreClient.make_async_mp_client(
                  vllm_config=vllm_config,
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index ebf230ad7..02636ee70 100644
+index ebf230ad7e..02636ee703 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -83,7 +83,7 @@ class ShardedOutputProcessor:
@@ -97,7 +97,7 @@ index ebf230ad7..02636ee70 100644
              self.shards[idx].add_request(
                  request, prompt, parent_req, index, queue
 diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
-index c579c92ba..bf7a514b8 100644
+index c579c92baf..bf7a514b87 100644
 --- a/vllm/v1/engine/input_processor.py
 +++ b/vllm/v1/engine/input_processor.py
 @@ -42,6 +42,8 @@ class InputProcessor:

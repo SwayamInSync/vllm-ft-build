@@ -8,7 +8,7 @@ Subject: [PATCH] Patch 1: Give each API thread its own listening socket
  1 file changed, 19 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
-index bdc5fc532..4fabeafe8 100644
+index bdc5fc5322..4fabeafe83 100644
 --- a/vllm/entrypoints/openai/ft_threaded_api_server.py
 +++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
 @@ -13,6 +13,7 @@ import threading

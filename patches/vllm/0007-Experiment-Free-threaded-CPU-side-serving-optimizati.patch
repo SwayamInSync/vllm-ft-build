@@ -33,7 +33,7 @@ Serial paths are preserved when the flags are unset.
  create mode 100644 vllm/entrypoints/openai/ft_serialize.py
 
 diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
-index 8f6d76d78..71860d7c0 100644
+index 8f6d76d785..71860d7c06 100644
 --- a/vllm/entrypoints/openai/chat_completion/serving.py
 +++ b/vllm/entrypoints/openai/chat_completion/serving.py
 @@ -23,6 +23,7 @@ from vllm.entrypoints.chat_utils import (
@@ -57,7 +57,7 @@ index 8f6d76d78..71860d7c0 100644
  
              # once the final token is handled, if stream_options.include_usage
 diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
-index f393954e2..3096fbbbb 100644
+index f393954e2a..3096fbbbb1 100644
 --- a/vllm/entrypoints/openai/completion/serving.py
 +++ b/vllm/entrypoints/openai/completion/serving.py
 @@ -14,6 +14,7 @@ from fastapi import Request
@@ -84,7 +84,7 @@ index f393954e2..3096fbbbb 100644
              total_prompt_tokens = sum(num_prompt_tokens)
 diff --git a/vllm/entrypoints/openai/ft_serialize.py b/vllm/entrypoints/openai/ft_serialize.py
 new file mode 100644
-index 000000000..4a11167bd
+index 0000000000..4a11167bd6
 --- /dev/null
 +++ b/vllm/entrypoints/openai/ft_serialize.py
 @@ -0,0 +1,58 @@
@@ -147,7 +147,7 @@ index 000000000..4a11167bd
 +        _get_pool(), functools.partial(obj.model_dump_json, **kwargs)
 +    )
 diff --git a/vllm/v1/structured_output/__init__.py b/vllm/v1/structured_output/__init__.py
-index 6a4fcbb62..0b075dec1 100644
+index 6a4fcbb629..0b075dec1c 100644
 --- a/vllm/v1/structured_output/__init__.py
 +++ b/vllm/v1/structured_output/__init__.py
 @@ -2,6 +2,8 @@
@@ -178,7 +178,7 @@ index 6a4fcbb62..0b075dec1 100644
              self.fill_bitmask_parallel_batch_size = 16
              # Use:
 diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
-index d51bf2284..4234303be 100644
+index d51bf22840..4234303bec 100644
 --- a/vllm/v1/worker/gpu_model_runner.py
 +++ b/vllm/v1/worker/gpu_model_runner.py
 @@ -4,6 +4,7 @@

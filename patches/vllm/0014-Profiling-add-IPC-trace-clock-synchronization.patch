@@ -9,7 +9,7 @@ Record a realtime/monotonic clock snapshot for Kineto alignment and serialize co
  1 file changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/profiler/ipc_trace.py b/vllm/profiler/ipc_trace.py
-index ba7ac13dd..e95ff3374 100644
+index ba7ac13dd1..e95ff33745 100644
 --- a/vllm/profiler/ipc_trace.py
 +++ b/vllm/profiler/ipc_trace.py
 @@ -90,6 +90,17 @@ def _process_sort_index(name: str) -> int:

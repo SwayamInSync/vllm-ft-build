@@ -10,7 +10,7 @@ Construct and control the single FT process-wide profiler from the process main 
  2 files changed, 155 insertions(+), 9 deletions(-)
 
 diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
-index 905a5c3da..bdc5fc532 100644
+index 905a5c3da7..bdc5fc5322 100644
 --- a/vllm/entrypoints/openai/ft_threaded_api_server.py
 +++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
 @@ -19,6 +19,11 @@ from vllm.entrypoints.openai.api_server import (
@@ -72,7 +72,7 @@ index 905a5c3da..bdc5fc532 100644
          for sig, handler in previous_handlers.items():
              signal.signal(sig, handler)
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 36f2d3f72..34ff75c41 100644
+index 36f2d3f725..34ff75c414 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -1,8 +1,11 @@

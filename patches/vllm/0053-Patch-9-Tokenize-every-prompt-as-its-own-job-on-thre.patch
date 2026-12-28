@@ -14,7 +14,7 @@ Subject: [PATCH] Patch 9: Tokenize every prompt as its own job on threads that
  create mode 100644 vllm/renderers/ft_encode_pool.py
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index fea266f28..5c80d32b0 100644
+index fea266f28e..5c80d32b0e 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -22,6 +22,7 @@ from prometheus_client import CollectorRegistry
@@ -151,7 +151,7 @@ index fea266f28..5c80d32b0 100644
 +    ft_config.configure_serving(serve_args(api_server_count=api_threads))
 +    assert os.environ["VLLM_FT_ENCODE_THREADS"] == str(expected)
 diff --git a/vllm/ft_config.py b/vllm/ft_config.py
-index 5e2510436..411b75580 100644
+index 5e25104365..411b755807 100644
 --- a/vllm/ft_config.py
 +++ b/vllm/ft_config.py
 @@ -87,6 +87,7 @@ def configure_serving(args: argparse.Namespace) -> None:
@@ -171,7 +171,7 @@ index 5e2510436..411b75580 100644
          "VLLM_FT_IMMORTALIZE": "1",
          "VLLM_FT_MODEL_THREAD": "0" if _uses_speculation(args) else "1",
 diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
-index 41d8c0075..173c28937 100644
+index 41d8c0075f..173c289377 100644
 --- a/vllm/renderers/base.py
 +++ b/vllm/renderers/base.py
 @@ -47,6 +47,7 @@ from vllm.utils.torch_utils import set_default_torch_num_threads
@@ -213,7 +213,7 @@ index 41d8c0075..173c28937 100644
  
 diff --git a/vllm/renderers/ft_encode_pool.py b/vllm/renderers/ft_encode_pool.py
 new file mode 100644
-index 000000000..40ce24d5b
+index 0000000000..40ce24d5b6
 --- /dev/null
 +++ b/vllm/renderers/ft_encode_pool.py
 @@ -0,0 +1,67 @@
@@ -285,7 +285,7 @@ index 000000000..40ce24d5b
 +            _encode_pool = EncodePool(threads)
 +        return _encode_pool
 diff --git a/vllm/renderers/hf.py b/vllm/renderers/hf.py
-index e79660772..196456ea9 100644
+index e796607722..196456ea9e 100644
 --- a/vllm/renderers/hf.py
 +++ b/vllm/renderers/hf.py
 @@ -43,13 +43,18 @@ from vllm.multimodal.processing.processor import (

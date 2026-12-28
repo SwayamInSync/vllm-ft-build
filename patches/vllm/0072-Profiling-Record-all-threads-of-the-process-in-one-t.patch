@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:38:31 +0530
+Subject: [PATCH] Profiling: Record all threads of the process in one trace,
+ without Python stacks while the GIL is off
+
+---
+ vllm/profiler/wrapper.py     | 17 ++++++++++++++++-
+ vllm/v1/worker/gpu_worker.py |  1 +
+ 2 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/profiler/wrapper.py b/vllm/profiler/wrapper.py
+index 201b450784..0883aa807e 100644
+--- a/vllm/profiler/wrapper.py
++++ b/vllm/profiler/wrapper.py
+@@ -1,12 +1,14 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++import sys
+ from abc import ABC, abstractmethod
+ from collections.abc import Callable
+ from contextlib import nullcontext
+ from typing import Literal
+ 
+ import torch
++from torch._C._profiler import _ExperimentalConfig
+ from typing_extensions import override
+ 
+ from vllm.config import ProfilerConfig
+@@ -164,7 +166,9 @@ class TorchProfilerWrapper(WorkerProfiler):
+         local_rank: int,
+         activities: list[TorchProfilerActivity],
+         on_trace_ready: Callable[[torch.profiler.profile], None] | None = None,
++        all_threads: bool = False,
+     ) -> None:
++        """`all_threads` also records what other threads than the caller's run."""
+         super().__init__(profiler_config)
+ 
+         self.local_rank = local_rank
+@@ -215,14 +219,25 @@ class TorchProfilerWrapper(WorkerProfiler):
+                     profiler_config.active_iterations,
+                 )
+ 
++        with_stack = profiler_config.torch_profiler_with_stack
++        if with_stack and not getattr(sys, "_is_gil_enabled", lambda: True)():
++            logger.warning_once(
++                "Profiling without Python stacks: PyTorch can only record them "
++                "with the GIL."
++            )
++            with_stack = False
++
+         self.profiler = torch.profiler.profile(
+             activities=[TorchProfilerActivityMap[activity] for activity in activities],
+             schedule=profiler_schedule,
+             record_shapes=profiler_config.torch_profiler_record_shapes,
+             profile_memory=profiler_config.torch_profiler_with_memory,
+-            with_stack=profiler_config.torch_profiler_with_stack,
++            with_stack=with_stack,
+             with_flops=profiler_config.torch_profiler_with_flops,
+             on_trace_ready=trace_handler,
++            experimental_config=(
++                _ExperimentalConfig(profile_all_threads=True) if all_threads else None
++            ),
+         )
+ 
+         # Track if we're using a schedule (need to call step())
+diff --git a/vllm/v1/worker/gpu_worker.py b/vllm/v1/worker/gpu_worker.py
+index 582c6a17cb..afb0047ed8 100644
+--- a/vllm/v1/worker/gpu_worker.py
++++ b/vllm/v1/worker/gpu_worker.py
+@@ -902,6 +902,7 @@ class Worker(WorkerBase):
+                         worker_name=trace_name,
+                         local_rank=self.local_rank,
+                         activities=["CPU", "CUDA"],
++                        all_threads=self.vllm_config.threaded_layout is not None,
+                     )
+                     logger.debug(
+                         "Starting torch profiler with trace name: %s", trace_name

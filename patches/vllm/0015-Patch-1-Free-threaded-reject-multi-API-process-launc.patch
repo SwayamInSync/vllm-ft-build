@@ -18,7 +18,7 @@ scaling mechanism remains one API process with frontend handler threads.
  2 files changed, 30 insertions(+)
 
 diff --git a/vllm/entrypoints/cli/serve.py b/vllm/entrypoints/cli/serve.py
-index ea4bf1b62..5d81b2d80 100644
+index ea4bf1b62d..5d81b2d80b 100644
 --- a/vllm/entrypoints/cli/serve.py
 +++ b/vllm/entrypoints/cli/serve.py
 @@ -2,6 +2,7 @@
@@ -67,7 +67,7 @@ index ea4bf1b62..5d81b2d80 100644
              run_dp_supervisor(args)
          elif args.api_server_count < 1:
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index d85955ea1..a7ee252ad 100644
+index d85955ea1b..a7ee252ad1 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -170,6 +170,12 @@ class AsyncInprocClient:

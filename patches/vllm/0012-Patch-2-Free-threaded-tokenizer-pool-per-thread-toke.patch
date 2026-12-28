@@ -21,7 +21,7 @@ borrow/return behaviour is preserved exactly.
  1 file changed, 26 insertions(+)
 
 diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
-index b4248e229..225cd22d8 100644
+index b4248e229a..225cd22d8f 100644
 --- a/vllm/tokenizers/hf.py
 +++ b/vllm/tokenizers/hf.py
 @@ -2,7 +2,9 @@

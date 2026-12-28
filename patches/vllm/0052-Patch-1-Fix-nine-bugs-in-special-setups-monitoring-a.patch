@@ -26,7 +26,7 @@ Subject: [PATCH] Patch 1: Fix nine bugs in special setups, monitoring and
  18 files changed, 923 insertions(+), 287 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index 118d1f4ee..fea266f28 100644
+index 118d1f4ee6..fea266f28e 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -4,17 +4,22 @@ import argparse
@@ -665,7 +665,7 @@ index 118d1f4ee..fea266f28 100644
 +    # Each by the thread that uses it: another thread's copy is about 5% slower.
 +    assert len(set(copied_by)) == 3
 diff --git a/vllm/device_allocator/cumem.py b/vllm/device_allocator/cumem.py
-index 6edd69a94..9e941d29e 100644
+index 6edd69a949..9e941d29e3 100644
 --- a/vllm/device_allocator/cumem.py
 +++ b/vllm/device_allocator/cumem.py
 @@ -130,7 +130,7 @@ class CuMemAllocator:
@@ -735,7 +735,7 @@ index 6edd69a94..9e941d29e 100644
 +        handles = [data.handle for data in list(self.pointer_to_data.values())]
 +        return sum(handle[1] for handle in handles if handle[0] == device)
 diff --git a/vllm/entrypoints/launcher.py b/vllm/entrypoints/launcher.py
-index 7acce5136..bd6042a98 100644
+index 7acce51362..bd6042a98e 100644
 --- a/vllm/entrypoints/launcher.py
 +++ b/vllm/entrypoints/launcher.py
 @@ -82,6 +82,10 @@ async def serve_http(
@@ -773,7 +773,7 @@ index 7acce5136..bd6042a98 100644
          return dummy_shutdown()
      except asyncio.CancelledError:
 diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
-index db67a1d2d..afc9593cf 100644
+index db67a1d2d9..afc9593cfe 100644
 --- a/vllm/entrypoints/openai/api_server.py
 +++ b/vllm/entrypoints/openai/api_server.py
 @@ -132,7 +132,6 @@ async def build_async_engine_client_from_engine_args(
@@ -799,7 +799,7 @@ index db67a1d2d..afc9593cf 100644
          yield async_llm
      finally:
 diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
-index 708ff1453..5c6d45922 100644
+index 708ff14537..5c6d459224 100644
 --- a/vllm/entrypoints/openai/ft_threaded_api_server.py
 +++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
 @@ -12,12 +12,14 @@ import threading
@@ -862,7 +862,7 @@ index 708ff1453..5c6d45922 100644
      decorate_logs("APIServer", skip_if_decorated=True)
      listen_address, listener = setup_server(args)
 diff --git a/vllm/entrypoints/serve/instrumentator/metrics.py b/vllm/entrypoints/serve/instrumentator/metrics.py
-index 523145138..6f1183fac 100644
+index 5231451383..6f1183fac5 100644
 --- a/vllm/entrypoints/serve/instrumentator/metrics.py
 +++ b/vllm/entrypoints/serve/instrumentator/metrics.py
 @@ -1,12 +1,15 @@
@@ -919,7 +919,7 @@ index 523145138..6f1183fac 100644
      # Add prometheus asgi middleware to route /metrics requests
      metrics_route = Mount("/metrics", make_asgi_app(registry=registry))
 diff --git a/vllm/ft_config.py b/vllm/ft_config.py
-index bdb79ae48..5e2510436 100644
+index bdb79ae488..5e25104365 100644
 --- a/vllm/ft_config.py
 +++ b/vllm/ft_config.py
 @@ -40,8 +40,24 @@ def _unsupported(args: argparse.Namespace) -> str | None:
@@ -985,7 +985,7 @@ index bdb79ae48..5e2510436 100644
      return any(
          getattr(args, name, None)
 diff --git a/vllm/lora/layers/utils.py b/vllm/lora/layers/utils.py
-index cb2054fb5..599831de9 100644
+index cb2054fb5f..599831de94 100644
 --- a/vllm/lora/layers/utils.py
 +++ b/vllm/lora/layers/utils.py
 @@ -12,16 +12,16 @@ from vllm.model_executor.layers.fused_moe.fused_moe import try_get_optimal_moe_c
@@ -1012,7 +1012,7 @@ index cb2054fb5..599831de9 100644
  
  class LoRAMappingType(Enum):
 diff --git a/vllm/model_executor/layers/attention/mm_encoder_attention.py b/vllm/model_executor/layers/attention/mm_encoder_attention.py
-index 1731cc26b..fa35749c4 100644
+index 1731cc26bc..fa35749c43 100644
 --- a/vllm/model_executor/layers/attention/mm_encoder_attention.py
 +++ b/vllm/model_executor/layers/attention/mm_encoder_attention.py
 @@ -165,20 +165,20 @@ FLASHINFER_MAX_SEQLEN_BUCKETS = [
@@ -1043,7 +1043,7 @@ index 1731cc26b..fa35749c4 100644
  
  def add_padding_to_seqlens(
 diff --git a/vllm/multimodal/media/connector.py b/vllm/multimodal/media/connector.py
-index babc4c742..54fcb920b 100644
+index babc4c742a..54fcb920b4 100644
 --- a/vllm/multimodal/media/connector.py
 +++ b/vllm/multimodal/media/connector.py
 @@ -38,6 +38,15 @@ global_thread_pool = ThreadPoolExecutor(
@@ -1063,7 +1063,7 @@ index babc4c742..54fcb920b 100644
  
  MODALITY_IO_MAP: dict[str, type[MediaIO]] = {
 diff --git a/vllm/utils/torch_utils.py b/vllm/utils/torch_utils.py
-index 12ec5b0fc..660687bbf 100644
+index 12ec5b0fcc..660687bbfd 100644
 --- a/vllm/utils/torch_utils.py
 +++ b/vllm/utils/torch_utils.py
 @@ -725,26 +725,26 @@ def current_stream() -> torch.cuda.Stream:
@@ -1103,7 +1103,7 @@ index 12ec5b0fc..660687bbf 100644
  
  def weak_ref_tensor(tensor: Any) -> Any:
 diff --git a/vllm/v1/attention/backends/flashinfer.py b/vllm/v1/attention/backends/flashinfer.py
-index a81c5742c..13668e5f0 100755
+index a81c5742c1..13668e5f09 100755
 --- a/vllm/v1/attention/backends/flashinfer.py
 +++ b/vllm/v1/attention/backends/flashinfer.py
 @@ -84,16 +84,17 @@ FP4_DTYPE = torch.uint8
@@ -1130,7 +1130,7 @@ index a81c5742c..13668e5f0 100755
  
  @triton.jit
 diff --git a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
-index 842153f40..6fcc91c3f 100644
+index 842153f403..6fcc91c3f6 100644
 --- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
 +++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
 @@ -235,19 +235,18 @@ class FlashInferMLASparseMetadataBuilder(
@@ -1159,7 +1159,7 @@ index 842153f40..6fcc91c3f 100644
  
  class FlashInferMLASparseImpl(SparseMLAAttentionImpl[FlashInferMLASparseMetadata]):
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 0602feeb7..9d62f8c5e 100644
+index 0602feeb79..9d62f8c5ef 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -43,23 +43,33 @@ so no parallel_state patch is required.
@@ -1783,7 +1783,7 @@ index 0602feeb7..9d62f8c5e 100644
 -            return self._unsupported(name)
 -        raise AttributeError(name)
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 0798f0e05..892f98370 100644
+index 0798f0e05a..892f983704 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -289,7 +289,17 @@ class AsyncLLM(EngineClient):
@@ -1909,7 +1909,7 @@ index 0798f0e05..892f98370 100644
              return
          coros = []
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 3fd7398d1..31050cba4 100644
+index 3fd7398d1a..31050cba49 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -79,6 +79,7 @@ class ShardedOutputProcessor:
@@ -1981,7 +1981,7 @@ index 3fd7398d1..31050cba4 100644
                  if finished:
                      with self._lock:
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index cc30523a5..1513d786e 100644
+index cc30523a5d..1513d786e1 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -549,6 +549,19 @@ class OutputProcessor:
@@ -2005,7 +2005,7 @@ index cc30523a5..1513d786e 100644
          return len(self.request_states)
  
 diff --git a/vllm/v1/worker/workspace.py b/vllm/v1/worker/workspace.py
-index 1c502bfd8..7ca55a24a 100644
+index 1c502bfd8f..7ca55a24a0 100644
 --- a/vllm/v1/worker/workspace.py
 +++ b/vllm/v1/worker/workspace.py
 @@ -24,8 +24,14 @@ def _compute_bytes(shape: tuple[int, ...], dtype: torch.dtype) -> int:

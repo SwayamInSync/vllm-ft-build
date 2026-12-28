@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 14:38:21 +0530
+Subject: [PATCH] Patch 3: Tell the CUDA graphs of the engines apart by their
+ config, and capture all of them on their own stream
+
+---
+ vllm/compilation/backends.py            |  4 +--
+ vllm/compilation/breakable_cudagraph.py | 20 +++++++------
+ vllm/compilation/cuda_graph.py          | 27 ++++++++---------
+ vllm/v1/spec_decode/gemma4.py           |  4 ++-
+ vllm/v1/worker/encoder_cudagraph.py     |  7 ++++-
+ vllm/v1/worker/gpu/cudagraph_utils.py   |  4 +--
+ vllm/v1/worker/gpu_model_runner.py      | 39 ++++---------------------
+ 7 files changed, 41 insertions(+), 64 deletions(-)
+
+diff --git a/vllm/compilation/backends.py b/vllm/compilation/backends.py
+index 251b4c635d..5a67415f10 100644
+--- a/vllm/compilation/backends.py
++++ b/vllm/compilation/backends.py
+@@ -1069,9 +1069,7 @@ class VllmBackend:
+         self.compilation_config.cache_dir = cache_dir
+         rank = vllm_config.parallel_config.rank
+         dp_rank = vllm_config.parallel_config.data_parallel_index
+-        dev = torch.accelerator.current_device_index()
+-        local_cache_dir = os.path.join(
+-            cache_dir, f"rank_{rank}_{dp_rank}_dev{dev}", self.prefix)
++        local_cache_dir = os.path.join(cache_dir, f"rank_{rank}_{dp_rank}", self.prefix)
+         os.makedirs(local_cache_dir, exist_ok=True)
+         self.compilation_config.local_cache_dir = local_cache_dir
+ 
+diff --git a/vllm/compilation/breakable_cudagraph.py b/vllm/compilation/breakable_cudagraph.py
+index c63122e3b0..d36a5770bc 100644
+--- a/vllm/compilation/breakable_cudagraph.py
++++ b/vllm/compilation/breakable_cudagraph.py
+@@ -261,15 +261,17 @@ class BreakableCUDAGraphWrapper:
+     )
+ 
+     @classmethod
+-    def clear_all_graphs(cls, device: Any = None) -> None:
+-        # See CUDAGraphWrapper.clear_all_graphs: ``device`` scopes the clear to
+-        # one engine's device for free-threaded in-process multi-engine serving.
+-        for instance in list(cls._all_instances):
+-            if (
+-                device is not None
+-                and instance.vllm_config.device_config.device != device
+-            ):
+-                continue
++    def instances_of(cls, vllm_config: VllmConfig) -> list[BreakableCUDAGraphWrapper]:
++        """The instances of one engine. A process can have several."""
++        return [
++            instance
++            for instance in list(cls._all_instances)
++            if instance.vllm_config.device_config is vllm_config.device_config
++        ]
++
++    @classmethod
++    def clear_all_graphs(cls, vllm_config: VllmConfig) -> None:
++        for instance in cls.instances_of(vllm_config):
+             instance.clear_graphs()
+ 
+     def __init__(
+diff --git a/vllm/compilation/cuda_graph.py b/vllm/compilation/cuda_graph.py
+index 3ab3eaaac7..c058757a72 100644
+--- a/vllm/compilation/cuda_graph.py
++++ b/vllm/compilation/cuda_graph.py
+@@ -170,21 +170,18 @@ class CUDAGraphWrapper:
+     _all_instances: ClassVar[weakref.WeakSet["CUDAGraphWrapper"]] = weakref.WeakSet()
+ 
+     @classmethod
+-    def clear_all_graphs(cls, device: Any = None) -> None:
+-        """Clear captured graphs from all CUDAGraphWrapper instances.
+-
+-        If ``device`` is not None, only clear instances bound to that device.
+-        Free-threaded in-process multi-engine serving builds several engines
+-        (each on its own ``cuda:i``) in ONE process; a per-engine capture must
+-        not wipe the graphs another engine already captured. Default (None)
+-        keeps the stock single-process behavior of clearing everything.
+-        """
+-        for instance in list(cls._all_instances):
+-            if (
+-                device is not None
+-                and instance.vllm_config.device_config.device != device
+-            ):
+-                continue
++    def instances_of(cls, vllm_config: VllmConfig) -> list["CUDAGraphWrapper"]:
++        """The instances of one engine. A process can have several."""
++        return [
++            instance
++            for instance in list(cls._all_instances)
++            if instance.vllm_config.device_config is vllm_config.device_config
++        ]
++
++    @classmethod
++    def clear_all_graphs(cls, vllm_config: VllmConfig) -> None:
++        """Clear captured graphs from all CUDAGraphWrapper instances of an engine."""
++        for instance in cls.instances_of(vllm_config):
+             instance.clear_graphs()
+ 
+     def __init__(
+diff --git a/vllm/v1/spec_decode/gemma4.py b/vllm/v1/spec_decode/gemma4.py
+index b0a02774fa..37f8b81bf5 100644
+--- a/vllm/v1/spec_decode/gemma4.py
++++ b/vllm/v1/spec_decode/gemma4.py
+@@ -16,6 +16,7 @@ import torch.nn as nn
+ from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
++from vllm.utils.torch_utils import current_stream
+ from vllm.v1.attention.backend import CommonAttentionMetadata
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+@@ -124,7 +125,8 @@ class Gemma4Proposer(SpecDecodeBaseProposer):
+             torch.accelerator.synchronize()
+ 
+             g = torch.cuda.CUDAGraph()
+-            with torch.cuda.graph(g):
++            # torch's default stream for this lives on the first GPU that captured.
++            with torch.cuda.graph(g, stream=current_stream()):
+                 static_output = masked_emb.get_top_tokens(
+                     static_input,
+                     lm_head_weight,
+diff --git a/vllm/v1/worker/encoder_cudagraph.py b/vllm/v1/worker/encoder_cudagraph.py
+index 6d5aa6f412..3012306817 100644
+--- a/vllm/v1/worker/encoder_cudagraph.py
++++ b/vllm/v1/worker/encoder_cudagraph.py
+@@ -19,6 +19,7 @@ from vllm.model_executor.models.interfaces import (
+ )
+ from vllm.model_executor.models.utils import scatter_output_slices
+ from vllm.model_executor.models.vision import get_load_balance_assignment
++from vllm.utils.torch_utils import current_stream
+ from vllm.v1.worker.encoder_cudagraph_defs import (
+     EncoderCudaGraphConfig,
+     EncoderItemSpec,
+@@ -220,7 +221,11 @@ class EncoderCudaGraphManager:
+             output_buffer = torch.empty_like(output)
+ 
+         graph = torch.cuda.CUDAGraph()
+-        with torch.inference_mode(), torch.cuda.graph(graph):
++        # torch's default stream for this lives on the first GPU that captured.
++        with (
++            torch.inference_mode(),
++            torch.cuda.graph(graph, stream=current_stream()),
++        ):
+             output = self.model.encoder_cudagraph_forward(mm_kwargs, buffers)
+             output_buffer.copy_(output)
+ 
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index 90350b672b..ed90c3093b 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -242,8 +242,8 @@ class CudaGraphManager:
+                         # Sync offloader's copy stream before capture.
+                         # Ensure any pre-capture prefetches from offloader are complete.
+                         get_offloader().sync_prev_onload()
+-                        # torch's default capture stream is per process and lives
+-                        # on the first GPU that captured.
++                        # torch's default stream for this lives on the first GPU
++                        # that captured.
+                         with torch.cuda.graph(
+                             graph, self.pool, stream=current_stream()
+                         ):
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 17f4a4aef4..849fb0620a 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -6288,33 +6288,10 @@ class GPUModelRunner(
+         # Use a temporary pool for profiling to avoid fragmentation in the main pool.
+         profiling_pool = current_platform.graph_pool_handle()
+         original_pools: dict[int, Any] = {}
+-        # Free-threaded in-process multi-engine serving builds several engines
+-        # (each pinned to its own cuda:i) in ONE process. CUDA-graph capture
+-        # bookkeeping (_all_instances / clear_all_graphs) is process-global and
+-        # single-engine-assumed, so building engine i would clear the graphs
+-        # engine <i already captured. Such engines have an indexed device in
+-        # their config; scope the bookkeeping to it. Stock configs carry no
+-        # index and keep the process-wide behavior.
+-        config_device = self.vllm_config.device_config.device
+-        _ft_cg_dev = (
+-            config_device
+-            if config_device is not None and config_device.index is not None
+-            else None
+-        )
+-
+-        def _ft_scope_wrappers(wrappers: list[Any]) -> list[Any]:
+-            if _ft_cg_dev is None:
+-                return wrappers
+-            return [
+-                w
+-                for w in wrappers
+-                if w.vllm_config.device_config.device == _ft_cg_dev
+-            ]
+-
+-        all_wrappers = _ft_scope_wrappers(
+-            list(CUDAGraphWrapper._all_instances)
+-            + list(BreakableCUDAGraphWrapper._all_instances)
+-        )
++        all_wrappers: list[Any] = [
++            *CUDAGraphWrapper.instances_of(self.vllm_config),
++            *BreakableCUDAGraphWrapper.instances_of(self.vllm_config),
++        ]
+         for instance in all_wrappers:
+             original_pools[id(instance)] = instance.graph_pool
+             instance.graph_pool = profiling_pool
+@@ -6365,12 +6342,8 @@ class GPUModelRunner(
+                 )
+ 
+         set_cudagraph_capturing_enabled(False)
+-        CUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
+-        BreakableCUDAGraphWrapper.clear_all_graphs(device=_ft_cg_dev)
+-        all_wrappers = _ft_scope_wrappers(
+-            list(CUDAGraphWrapper._all_instances)
+-            + list(BreakableCUDAGraphWrapper._all_instances)
+-        )
++        CUDAGraphWrapper.clear_all_graphs(self.vllm_config)
++        BreakableCUDAGraphWrapper.clear_all_graphs(self.vllm_config)
+         for instance in all_wrappers:
+             if id(instance) in original_pools:
+                 instance.graph_pool = original_pools[id(instance)]

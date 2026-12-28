@@ -8,7 +8,7 @@ Subject: [PATCH] Patch 7: Run the model on its own thread
  1 file changed, 104 insertions(+), 1 deletion(-)
 
 diff --git a/vllm/v1/executor/uniproc_executor.py b/vllm/v1/executor/uniproc_executor.py
-index 92e668406..50e418400 100644
+index 92e668406f..50e4184009 100644
 --- a/vllm/v1/executor/uniproc_executor.py
 +++ b/vllm/v1/executor/uniproc_executor.py
 @@ -1,6 +1,10 @@

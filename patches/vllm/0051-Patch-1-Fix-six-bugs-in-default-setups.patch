@@ -16,7 +16,7 @@ Subject: [PATCH] Patch 1: Fix six bugs in default setups
  9 files changed, 545 insertions(+), 61 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index d0744796a..118d1f4ee 100644
+index d0744796a4..118d1f4ee6 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -1,7 +1,9 @@
@@ -423,7 +423,7 @@ index d0744796a..118d1f4ee 100644
 +    processor.shutdown()
 +    assert not errors and not processor.has_unfinished_requests()
 diff --git a/vllm/connections.py b/vllm/connections.py
-index 8ef715f80..be51c0b7c 100644
+index 8ef715f804..be51c0b7c9 100644
 --- a/vllm/connections.py
 +++ b/vllm/connections.py
 @@ -3,6 +3,7 @@
@@ -470,7 +470,7 @@ index 8ef715f80..be51c0b7c 100644
      def _validate_http_url(self, url: str):
          parsed_url = parse_url(url)
 diff --git a/vllm/multimodal/registry.py b/vllm/multimodal/registry.py
-index 6c18f07c0..13f6047af 100644
+index 6c18f07c06..13f6047af5 100644
 --- a/vllm/multimodal/registry.py
 +++ b/vllm/multimodal/registry.py
 @@ -280,12 +280,12 @@ class MultiModalRegistry:
@@ -491,7 +491,7 @@ index 6c18f07c0..13f6047af 100644
                  parallel_config.data_parallel_size == 1
                  or parallel_config.data_parallel_external_lb
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 3b0ab365d..0602feeb7 100644
+index 3b0ab365d5..0602feeb79 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -47,6 +47,8 @@ import copy
@@ -676,7 +676,7 @@ index 3b0ab365d..0602feeb7 100644
          if self._closed:
              return
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index ec0920c00..0798f0e05 100644
+index ec0920c00b..0798f0e05a 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -427,6 +427,12 @@ class AsyncLLM(EngineClient):
@@ -727,7 +727,7 @@ index ec0920c00..0798f0e05 100644
              child_request.request_id = request_id
              child_request.sampling_params = child_params
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index 8714cf007..3fd7398d1 100644
+index 8714cf0077..3fd7398d1a 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -34,6 +34,7 @@ from vllm.v1.engine.output_processor import (
@@ -794,7 +794,7 @@ index 8714cf007..3fd7398d1 100644
                  num = len(eco.outputs)
                  iteration_stats = (
 diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
-index cb57ae625..cc30523a5 100644
+index cb57ae6255..cc30523a5d 100644
 --- a/vllm/v1/engine/output_processor.py
 +++ b/vllm/v1/engine/output_processor.py
 @@ -262,6 +262,7 @@ class RequestState:
@@ -956,7 +956,7 @@ index cb57ae625..cc30523a5 100644
                  pooling_output,
                  finish_reason,
 diff --git a/vllm/v1/engine/parallel_sampling.py b/vllm/v1/engine/parallel_sampling.py
-index 8eb6fa057..4e61fba02 100644
+index 8eb6fa057d..4e61fba022 100644
 --- a/vllm/v1/engine/parallel_sampling.py
 +++ b/vllm/v1/engine/parallel_sampling.py
 @@ -1,6 +1,7 @@
@@ -978,7 +978,7 @@ index 8eb6fa057..4e61fba02 100644
          self.output_aggregator = (
              [cast(CompletionOutput, None)] * sampling_params.n
 diff --git a/vllm/v1/structured_output/__init__.py b/vllm/v1/structured_output/__init__.py
-index 0b075dec1..9e5349c2c 100644
+index 0b075dec1c..9e5349c2c0 100644
 --- a/vllm/v1/structured_output/__init__.py
 +++ b/vllm/v1/structured_output/__init__.py
 @@ -58,6 +58,7 @@ class StructuredOutputManager:

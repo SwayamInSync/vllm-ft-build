@@ -12,7 +12,7 @@ Subject: [PATCH] Patch 1: Set the free-threaded serving options from the
  create mode 100644 vllm/ft_config.py
 
 diff --git a/vllm/entrypoints/cli/serve.py b/vllm/entrypoints/cli/serve.py
-index 3b4bf37ba..6bce43192 100644
+index 3b4bf37bae..6bce431920 100644
 --- a/vllm/entrypoints/cli/serve.py
 +++ b/vllm/entrypoints/cli/serve.py
 @@ -17,6 +17,7 @@ from vllm.entrypoints.openai.dp_supervisor import (
@@ -66,7 +66,7 @@ index 3b4bf37ba..6bce43192 100644
              rust_frontend=bool(envs.VLLM_RUST_FRONTEND_PATH),
          )
 diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
-index cbc090c0b..db67a1d2d 100644
+index cbc090c0b2..db67a1d2d9 100644
 --- a/vllm/entrypoints/openai/api_server.py
 +++ b/vllm/entrypoints/openai/api_server.py
 @@ -56,6 +56,7 @@ from vllm.entrypoints.utils import (
@@ -87,7 +87,7 @@ index cbc090c0b..db67a1d2d 100644
      if ft_api_threads > 1:
 diff --git a/vllm/ft_config.py b/vllm/ft_config.py
 new file mode 100644
-index 000000000..714dd688b
+index 0000000000..714dd688b2
 --- /dev/null
 +++ b/vllm/ft_config.py
 @@ -0,0 +1,102 @@

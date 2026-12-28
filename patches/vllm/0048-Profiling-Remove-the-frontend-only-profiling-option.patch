@@ -8,7 +8,7 @@ Subject: [PATCH] Profiling: Remove the frontend-only profiling option
  1 file changed, 3 insertions(+), 10 deletions(-)
 
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index 397754e32..ec0920c00 100644
+index 397754e326..ec0920c00b 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -1110,13 +1110,9 @@ class AsyncLLM(EngineClient):

@@ -11,7 +11,7 @@ queue puts by request ID so queue wait is measured consistently.
  2 files changed, 10 insertions(+), 2 deletions(-)
 
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index 67a682bf6..3538ec972 100644
+index 67a682bf66..3538ec9722 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -304,7 +304,7 @@ class _InprocEnginePool:
@@ -40,7 +40,7 @@ index 67a682bf6..3538ec972 100644
  
      def pick_engine(self) -> int:
 diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
-index f7403bd82..7cd97473d 100644
+index f7403bd82b..7cd97473df 100644
 --- a/vllm/v1/engine/core.py
 +++ b/vllm/v1/engine/core.py
 @@ -1322,7 +1322,13 @@ class EngineCoreProc(EngineCore):

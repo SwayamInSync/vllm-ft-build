@@ -8,7 +8,7 @@ Subject: [PATCH] Cleanup: Remove the sampler fallback for a missing FlashInfer
  1 file changed, 23 insertions(+), 43 deletions(-)
 
 diff --git a/vllm/v1/sample/ops/topk_topp_sampler.py b/vllm/v1/sample/ops/topk_topp_sampler.py
-index 098ae63ad..f07fa17a9 100644
+index 098ae63ad5..f07fa17a9d 100644
 --- a/vllm/v1/sample/ops/topk_topp_sampler.py
 +++ b/vllm/v1/sample/ops/topk_topp_sampler.py
 @@ -37,54 +37,34 @@ class TopKTopPSampler(nn.Module):

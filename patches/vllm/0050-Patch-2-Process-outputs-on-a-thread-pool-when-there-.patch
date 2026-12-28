@@ -10,7 +10,7 @@ Subject: [PATCH] Patch 2: Process outputs on a thread pool when there is one
  2 files changed, 127 insertions(+), 9 deletions(-)
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index bbb2d94d8..d0744796a 100644
+index bbb2d94d8f..d0744796a4 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -7,20 +7,29 @@ import threading
@@ -190,7 +190,7 @@ index bbb2d94d8..d0744796a 100644
 +    for expected, got in zip(serial, threaded, strict=True):
 +        assert repr(expected) == repr(got)
 diff --git a/vllm/ft_config.py b/vllm/ft_config.py
-index 714dd688b..bdb79ae48 100644
+index 714dd688b2..bdb79ae488 100644
 --- a/vllm/ft_config.py
 +++ b/vllm/ft_config.py
 @@ -68,11 +68,16 @@ def configure_serving(args: argparse.Namespace) -> None:

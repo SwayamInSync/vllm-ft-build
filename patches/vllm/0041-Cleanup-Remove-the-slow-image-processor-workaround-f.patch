@@ -9,7 +9,7 @@ Subject: [PATCH] Cleanup: Remove the slow image processor workaround for
  1 file changed, 1 insertion(+), 1 deletion(-)
 
 diff --git a/vllm/model_executor/models/qwen2_vl.py b/vllm/model_executor/models/qwen2_vl.py
-index b51bff5d2..869e044c2 100644
+index b51bff5d25..869e044c2d 100644
 --- a/vllm/model_executor/models/qwen2_vl.py
 +++ b/vllm/model_executor/models/qwen2_vl.py
 @@ -850,7 +850,7 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):

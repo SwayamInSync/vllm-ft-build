@@ -16,7 +16,7 @@ Subject: [PATCH] Patch 1: Free-threaded thread-owned API frontends sharing one
  create mode 100644 vllm/entrypoints/openai/ft_threaded_api_server.py
 
 diff --git a/vllm/entrypoints/cli/serve.py b/vllm/entrypoints/cli/serve.py
-index 5d81b2d80..3b4bf37ba 100644
+index 5d81b2d80b..3b4bf37bae 100644
 --- a/vllm/entrypoints/cli/serve.py
 +++ b/vllm/entrypoints/cli/serve.py
 @@ -169,7 +169,15 @@ class ServeSubcommand(CLISubcommand):
@@ -37,7 +37,7 @@ index 5d81b2d80..3b4bf37ba 100644
      def validate(self, args: argparse.Namespace) -> None:
          validate_parsed_serve_args(args)
 diff --git a/vllm/entrypoints/launcher.py b/vllm/entrypoints/launcher.py
-index 8caeb8083..7acce5136 100644
+index 8caeb80836..7acce51362 100644
 --- a/vllm/entrypoints/launcher.py
 +++ b/vllm/entrypoints/launcher.py
 @@ -4,6 +4,7 @@
@@ -102,7 +102,7 @@ index 8caeb8083..7acce5136 100644
          return dummy_shutdown()
      except asyncio.CancelledError:
 diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
-index 461128ed9..cbc090c0b 100644
+index 461128ed90..cbc090c0b2 100644
 --- a/vllm/entrypoints/openai/api_server.py
 +++ b/vllm/entrypoints/openai/api_server.py
 @@ -8,7 +8,9 @@ import multiprocessing.forkserver as forkserver
@@ -172,7 +172,7 @@ index 461128ed9..cbc090c0b 100644
 +        uvloop.run(run_server(args))
 diff --git a/vllm/entrypoints/openai/ft_threaded_api_server.py b/vllm/entrypoints/openai/ft_threaded_api_server.py
 new file mode 100644
-index 000000000..905a5c3da
+index 0000000000..905a5c3da7
 --- /dev/null
 +++ b/vllm/entrypoints/openai/ft_threaded_api_server.py
 @@ -0,0 +1,171 @@
@@ -348,7 +348,7 @@ index 000000000..905a5c3da
 +        index, exc = errors.get_nowait()
 +        raise RuntimeError(f"FT API frontend thread {index} failed") from exc
 diff --git a/vllm/v1/engine/async_inproc_client.py b/vllm/v1/engine/async_inproc_client.py
-index a7ee252ad..11b9a3ff1 100644
+index a7ee252ad1..11b9a3ff17 100644
 --- a/vllm/v1/engine/async_inproc_client.py
 +++ b/vllm/v1/engine/async_inproc_client.py
 @@ -126,21 +126,6 @@ def apply_forward_context_tls_patch() -> None:
@@ -1151,7 +1151,7 @@ index a7ee252ad..11b9a3ff1 100644
      # ------------------------------------------------------------------
      # Unknown *_async admin methods -> clear error instead of AttributeError.
 diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
-index ecae71c61..fdcbe484c 100644
+index ecae71c61d..fdcbe484c7 100644
 --- a/vllm/v1/engine/async_llm.py
 +++ b/vllm/v1/engine/async_llm.py
 @@ -299,6 +299,9 @@ class AsyncLLM(EngineClient):
@@ -1165,7 +1165,7 @@ index ecae71c61..fdcbe484c 100644
              renderer.shutdown()
  
 diff --git a/vllm/v1/engine/ft_sharded_frontend.py b/vllm/v1/engine/ft_sharded_frontend.py
-index ec2501091..ebf230ad7 100644
+index ec25010919..ebf230ad7e 100644
 --- a/vllm/v1/engine/ft_sharded_frontend.py
 +++ b/vllm/v1/engine/ft_sharded_frontend.py
 @@ -63,6 +63,7 @@ class ShardedOutputProcessor:

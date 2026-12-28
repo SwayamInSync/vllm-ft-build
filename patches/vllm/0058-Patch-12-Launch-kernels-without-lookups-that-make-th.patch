@@ -12,7 +12,7 @@ Subject: [PATCH] Patch 12: Launch kernels without lookups that make the
  create mode 100644 vllm/compilation/kernel_launch.py
 
 diff --git a/tests/v1/engine/test_ft_inproc.py b/tests/v1/engine/test_ft_inproc.py
-index 7974c96af..8f1d1d04f 100644
+index 7974c96af9..8f1d1d04f0 100644
 --- a/tests/v1/engine/test_ft_inproc.py
 +++ b/tests/v1/engine/test_ft_inproc.py
 @@ -27,13 +27,16 @@ from tokenizers.pre_tokenizers import WhitespaceSplit
@@ -165,7 +165,7 @@ index 7974c96af..8f1d1d04f 100644
      class Model(TorchCompileWithNoGuardsWrapper):
          def __init__(self, compiled):
 diff --git a/vllm/compilation/decorators.py b/vllm/compilation/decorators.py
-index f1dbde566..102d464c3 100644
+index f1dbde566d..102d464c3b 100644
 --- a/vllm/compilation/decorators.py
 +++ b/vllm/compilation/decorators.py
 @@ -16,6 +16,10 @@ from torch._dynamo.symbolic_convert import InliningInstructionTranslator
@@ -214,7 +214,7 @@ index f1dbde566..102d464c3 100644
          ds_type = self.compilation_config.dynamic_shapes_config.type
 diff --git a/vllm/compilation/kernel_launch.py b/vllm/compilation/kernel_launch.py
 new file mode 100644
-index 000000000..8d1091192
+index 0000000000..8d1091192e
 --- /dev/null
 +++ b/vllm/compilation/kernel_launch.py
 @@ -0,0 +1,70 @@
