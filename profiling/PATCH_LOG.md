@@ -29,7 +29,7 @@ Everything that makes this work is in one package, `vllm/v1/threaded/`. The engi
 
 | Patch | Major change | In one line | Commits |
 |---|---|---|---|
-| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) (`threaded/__init__.py` explains the parts) | The port itself | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57, 59, 60, 71, 74 |
+| 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) (`threaded/__init__.py` explains the parts) | The port itself | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57, 59, 60, 71, 74, 75 |
 | 2 | [**Output threads**](#patch-2-output-threads) | One thread per engine and API server turns tokens into text | 9, 12, 23, 33, 49, 50, 63, 64 |
 | 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | What vLLM keeps once per process exists once per GPU | 3, 8, 31, 32, 65, 66 |
 | 4 | [**Keep the GIL off**](#patch-4-keep-the-gil-off) | vLLM's own modules declare that they do not need it, and the server checks it | 26, 27, 28, 62, 67 |
@@ -52,7 +52,7 @@ Patches 7, 8, 9 and 10 are part of the package and the renderer, so commit 71 ho
 |---|---|---|
 | **Layout** | Decides from the complete command line whether one process can serve it and with how many threads. Says why if it can not | `threaded/layout.py`, `config/threaded.py`, `config/vllm.py`, `envs.py`, `cli/serve.py` |
 | **Server** | Loads the models and builds what the API servers share on the main thread, then starts the API servers. They open the port together when all are ready. For a signal they close the port, let requests end within `--shutdown-timeout` or abort them, and only then the engines stop. A second Ctrl-C or a part that hangs ends the process | `threaded/server.py`, `launcher.py` |
-| **Engine** | Stock's `EngineCoreProc` on a thread. Its input queue and output queue lead to other threads instead of sockets. Scheduling, administration calls, pausing and draining are stock's code | `threaded/engine.py` |
+| **Engine** | Stock's `EngineCoreProc` on a thread. Its input queue and output queue lead to other threads instead of sockets. Scheduling, administration calls, pausing and draining are stock's code. One thing differs: after a step that starts nothing, stock sleeps for 1 ms to hand over the GIL. The fork goes on at once, or waits until a request arrives, so with few users the GPU does not stand still | `threaded/engine.py` |
 | **Client** | Stock's `AsyncMPClient` over the same queues. Picks the engine with the fewest requests, and divides the prompts of one request evenly | `threaded/client.py`, `threaded/async_llm.py`, `v1/engine/async_llm.py` |
 | **State per thread or engine** | The forward context, rotary embeddings, grammar backends, HTTP sessions, HTTP metrics, media threads and the children of a request with several answers | `forward_context.py`, `ubatching.py`, `rotary_embedding/__init__.py`, `structured_output/__init__.py`, `connections.py`, `instrumentator/metrics.py`, `media/connector.py`, `parallel_sampling.py`, `compilation/wrapper.py`, `sched/output.py` |
 
@@ -146,7 +146,7 @@ All versions equal stock's, except `tokenizers`.
 
 ## Tests
 
-`tests/v1/threaded/` has 98 tests without a GPU or a model:
+`tests/v1/threaded/` has about 100 tests without a GPU or a model:
 
 | File | What it covers |
 |---|---|

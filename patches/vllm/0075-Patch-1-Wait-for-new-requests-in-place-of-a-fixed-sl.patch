@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 17:36:53 +0530
+Subject: [PATCH] Patch 1: Wait for new requests in place of a fixed sleep
+
+---
+ tests/v1/threaded/test_engine.py | 33 +++++++++++++++++++++++++++++++-
+ vllm/v1/threaded/engine.py       | 18 +++++++++++++++++
+ 2 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/tests/v1/threaded/test_engine.py b/tests/v1/threaded/test_engine.py
+index 90cfbec89f..0c3bdeb069 100644
+--- a/tests/v1/threaded/test_engine.py
++++ b/tests/v1/threaded/test_engine.py
+@@ -5,6 +5,8 @@
+ import asyncio
+ import queue
+ import threading
++import time
++from types import SimpleNamespace
+ 
+ import pytest
+ 
+@@ -13,7 +15,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
+ from vllm.v1.engine.parallel_sampling import ParentRequest
+ from vllm.v1.pool.late_interaction import get_late_interaction_engine_index
+ from vllm.v1.threaded.client import SpreadPrompts
+-from vllm.v1.threaded.engine import RequestQueue
++from vllm.v1.threaded.engine import RequestQueue, ThreadedEngineCore
+ 
+ from .utils import ApiServer, make_request, running_pool, until
+ 
+@@ -45,6 +47,35 @@ def test_the_queue_keeps_the_order_of_arrival():
+     assert [payload for _, payload in taken] == ["a", "b", ["b"]]
+ 
+ 
++def test_waiting_for_a_message_ends_when_it_is_ready():
++    messages, start = RequestQueue(), time.monotonic()
++    messages.wait(0.05)
++    assert time.monotonic() - start >= 0.05 and messages.empty()
++    place = messages.reserve()
++    threading.Timer(
++        0.05, messages.fill, (place, (EngineCoreRequestType.ADD, 1))
++    ).start()
++    messages.wait(10)
++    assert time.monotonic() - start < 5 and not messages.empty()
++
++
++@pytest.mark.parametrize(
++    "outputs, executed, waits",
++    [({0: "a result"}, False, False), (None, True, False), (None, False, True)],
++)
++def test_the_engine_only_waits_after_a_step_that_did_nothing(outputs, executed, waits):
++    calls, sent = [], []
++    core = SimpleNamespace(
++        step_fn=lambda: (outputs, executed),
++        post_step=lambda model_executed: None,
++        output_queue=SimpleNamespace(put_nowait=sent.append),
++        input_queue=SimpleNamespace(wait=calls.append),
++        scheduler=SimpleNamespace(has_requests=lambda: True),
++    )
++    assert ThreadedEngineCore._process_engine_step(core) is executed
++    assert bool(calls) == waits and len(sent) == len(outputs or ())
++
++
+ def test_the_engine_goes_on_while_a_prompt_is_prepared(monkeypatch):
+     async def run(pool):
+         server, core = ApiServer(pool), pool.engines[0].core
+diff --git a/vllm/v1/threaded/engine.py b/vllm/v1/threaded/engine.py
+index 53f657de9c..cb254401e8 100644
+--- a/vllm/v1/threaded/engine.py
++++ b/vllm/v1/threaded/engine.py
+@@ -65,6 +65,11 @@ class RequestQueue:
+             place.message = message
+             self._changed.notify()
+ 
++    def wait(self, timeout: float) -> None:
++        """Return as soon as the first entry is ready, or after `timeout` seconds."""
++        with self._changed:
++            self._changed.wait_for(lambda: not self.empty(), timeout)
++
+     def empty(self) -> bool:
+         # Only the engine takes messages out, and it is the one that asks.
+         return not self._places or self._places[0].message is None
+@@ -133,6 +138,19 @@ class ThreadedEngineCore(EngineCoreProc):
+             self._handle_request_preproc_error(request)
+             return EngineCoreRequestType.WAKEUP, None
+ 
++    def _process_engine_step(self) -> bool:
++        """EngineCoreProc sleeps for 1 ms after a step that starts nothing on the GPU,
++        to hand over the GIL. Often the step has returned a result, and the requests
++        that came meanwhile can start at once."""
++        outputs, model_executed = self.step_fn()
++        for output in outputs.items() if outputs else ():
++            self.output_queue.put_nowait(output)
++        self.post_step(model_executed)
++        if not model_executed and not outputs and self.scheduler.has_requests():
++            # They can not run yet, for example while their grammar is compiled.
++            self.input_queue.wait(0.001)
++        return model_executed
++
+     def _send_finish_outputs_to_client(
+         self, req_ids: list[str], client_index: int, finish_reason: FinishReason
+     ) -> None:
