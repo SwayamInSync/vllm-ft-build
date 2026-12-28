@@ -59,12 +59,6 @@ BLOCKS = {  # name: models, configs, {cell name: cell}, window, reps
         "6 questions about 4 screenshots, c32, at once": pics(64, 32, 32, 4, "1920x1080", turns=6), "6 questions about 4 screenshots, c32, one by one": pics(64, 32, 32, 4, "1920x1080", turns=6) | dict(arrive=3.2)}, 35, 3),
     "L1bench": (["0.6B", "360M"], ["P1", "P4", "FT1", "FT4"], {"vllm bench: 1K > 256, 20 logprobs, c64": bench(0, 1024, 256, 64, 1600, logprobs=20, warm=64),
                                                                      "20 logprobs, 1K>256 c64": cell(0, 1024, 256, 64, range=V) | {"logprobs": 20}}, 35, 2),  # one GPU. One client process may be too slow for the tool here: see "limited"
-    # What FT-47 and FT-48 bring: the fork as it is, with both off (-s), with as many tokenizing threads (-x) or picture threads (-p) as API threads. +p is 8 picture threads, the default since FT-49.
-    "B1share": (["7B-1M"], ["P4", "P8", "FT4", "FT8", "FT4 -s", "FT8 -s", "FT4 -x"], {
-        "vllm bench: 100K shared prefix + 128 > 16, c32": bench(100 * K, 128, 16, 32, 600), "100K cached + 128 > 16, c32": cell(100 * K, 128, 16, 32, range=V), "32>1 c256": cell(0, 32, 1, 256, range=V)}, 30, 3),
-    "V1share": (["VL8B"], ["P2", "P8", "FT2", "FT8", "FT2 -s", "FT8 -s", "FT2 -p"], {
-        "vllm bench: 1 picture of 1280x720, 64 > 16, c64": bench(0, 64, 16, 64, 1200, images=1, image_size="1280x720"),
-        "6 questions about 1 picture, c64": pics(64, 32, 64, 1, "mix", turns=6), "6 questions about 4 screenshots, c32": pics(64, 32, 32, 4, "1920x1080", turns=6)}, 35, 3),
 }
 BLOCKS |= {  # requests with many prompts, and the users beside them: where garbage collection froze the fork before patch 11
     "G4": (["0.6B"], ["P4", "FT4"], {
@@ -98,19 +92,13 @@ ONE_GPU = ("V2", "L1", "L1bench")
 
 
 def config(name):
-    """Plan name to (python, environment, arguments). FT only: h1 is one hash thread per engine, -h, -m and -s switch an option off, -x, -p and +p set the threads that API servers share. +g is a second build of the fork in env/ftg (FTG_DIR), to time a change before it goes in."""
-    m = re.fullmatch(r"(P(?=\d+$)|FT-MP|FT)(\d+)(h1)?( -h)?( -m)?( -s| -x| -p| \+p| \+g)?", name)
+    """Plan name to (python, environment, arguments). P<n> is stock with n API servers, FT<n> the fork, FT-MP<n> the fork with stock's processes. FT<n> +g is a second build of the fork in env/ftg (FTG_DIR), to time a change before it goes in."""
+    m = re.fullmatch(r"(P(?=\d+$)|FT-MP(?=\d+$)|FT)(\d+)( \+g)?", name)
     if not m: raise ValueError(name)
-    kind, n, h1, no_h, no_m, shared = m.groups()
-    args = ["--api-server-count", n]
-    # DeepGEMM would turn the GIL back on; it only serves FP8 and DeepSeek models, none of which are benchmarked
-    env = {} if kind == "P" else {"PYTHON_GIL": "0", "VLLM_USE_DEEP_GEMM": "0", "FLASHINFER_WORKSPACE_BASE": str(FT_DIR / "fi-workspace")}
-    if kind == "FT-MP": env |= {"VLLM_FT_INPROC": "0", "VLLM_FT_TOKENIZER_THREADLOCAL": "1"}
-    if h1: env["VLLM_FT_PREHASH_THREADS"] = "h1"  # one per engine, filled in by serve_cmd
-    if no_h: env["VLLM_FT_PREHASH_THREADS"] = "0"
-    if no_m: env["VLLM_FT_MODEL_THREAD"] = "0"
-    env |= {None: {}, " -s": {"VLLM_FT_ENCODE_THREADS": "0", "VLLM_FT_MM_THREADS": "0"}, " -x": {"VLLM_FT_ENCODE_THREADS": n}, " -p": {"VLLM_FT_MM_THREADS": n}, " +p": {"VLLM_FT_MM_THREADS": "8"}, " +g": {}}[shared]
-    return (STOCK if kind == "P" else FTG if shared == " +g" else FT), env, args
+    kind, n, other = m.groups()
+    env = {} if kind == "P" else {"PYTHON_GIL": "0", "FLASHINFER_WORKSPACE_BASE": str(FT_DIR / "fi-workspace")}
+    if kind == "FT-MP": env["VLLM_USE_THREADED_SERVER"] = "0"
+    return (STOCK if kind == "P" else FTG if other else FT), env, ["--api-server-count", n]
 
 
 def base_env(gpus):
@@ -121,10 +109,9 @@ def base_env(gpus):
 
 def serve_cmd(name, mdl, gpus, port, cores):
     py, env, args = config(name); n = len(gpus.split(","))
-    if env.get("VLLM_FT_PREHASH_THREADS") == "h1": env["VLLM_FT_PREHASH_THREADS"] = str(n)
     if n > 1: args = ["--data-parallel-size", str(n), *args]
     # vLLM's own defaults for everything that affects speed, torch.compile and CUDA graphs included. Both sides get the same few options:
-    # the KV cache and context sizes, a usage field that reports cache hits, and logging off (several FT API threads cannot collect stats).
+    # the KV cache and context sizes, a usage field that reports cache hits, and logging off.
     common = [mdl["path"], "--served-model-name", "m", "--port", str(port), "--enable-prompt-tokens-details", "--max-model-len", str(mdl["max_len"]), "--kv-cache-memory-bytes", str(mdl["kv_bytes"]),
               "--no-enable-log-requests", "--disable-log-stats", "--disable-uvicorn-access-log", *mdl.get("args", [])]
     return ["taskset", "-c", cores, py, "-m", "vllm.entrypoints.cli.main", "serve", *common, *args], base_env(gpus) | env

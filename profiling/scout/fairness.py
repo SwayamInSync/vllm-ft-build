@@ -81,7 +81,7 @@ def loaded(log):
     t = Path(log).read_text(errors="replace"); m = re.search(r"non-default args: (\{.*\})", t); c = re.search(r"Initializing a V1 LLM engine \(\S+\) with config: (.*)", t)
     args = ast.literal_eval(re.sub(r"<(\w+\.\w+): .*?>", r"'\1'", m[1])) if m else None  # enums print as <Name.VALUE: 3>
     return dict(args=args, config=c[1] if c else None, backend=sorted(set(re.findall(r"Using (\w+) attention backend", t))),
-                gil="has been enabled to load module" in t, text=t)
+                gil="has been enabled to load module" in t or "has turned the GIL on" in t, text=t)
 
 
 def check_loaded(name, log):
@@ -94,6 +94,7 @@ def check_loaded(name, log):
         got = re.search(rf"'?\b{k}'?[=:] ?<?(?:\w+\.)?(\w+)", x["config"])
         if not got or got[1] != v: bad.append(f"{name}: {k} is {got[1] if got else 'unknown'}, vLLM ships {v}")
     if name.startswith("FT") and x["gil"]: bad.append(f"{name}: a module turned the GIL back on")
+    if re.match(r"FT\d", name) and (why := re.search(r"Serving from several processes, because (.*)", x["text"])): bad.append(f"{name}: used stock's processes, because {why[1]}")
     return bad
 
 

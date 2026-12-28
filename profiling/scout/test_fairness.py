@@ -20,10 +20,10 @@ check("a speed variable on stock", cmd("P4", env={"VLLM_USE_DEEP_GEMM": "0"}), "
 check("an allocator preloaded on stock", cmd("P4", env={"LD_PRELOAD": "libtcmalloc.so"}), "LD_PRELOAD")
 try: runner.config("P4x"); check("runner accepts P4x", [], "refused")
 except ValueError: check("runner refuses P4x", ["refused"], "refused")
-for bad in ("P4 -s", "P4 -x", "P2 -p", "P2 +p", "P4 +g"):
+for bad in ("P4 +g", "FT-MP4 +g", "FT4 -s", "FT4h1"):
     try: runner.config(bad); check(f"runner accepts {bad}", [], "refused")
     except ValueError: check(f"runner refuses {bad}", ["refused"], "refused")
-check("a fork variant has stock's options", cmd("FT4 -s"), None)
+check("a fork variant has stock's options", cmd("FT-MP4"), None)
 
 tmp = Path(tempfile.mkdtemp())
 def logs(name, side, *swap):
@@ -48,6 +48,7 @@ check("another number type on FT", f.check_pair("P1", P, "FT4", logs("t", "FT4",
 check("prefix caching off", f.check_loaded("P1", logs("p", "P1", ("enable_prefix_caching=True", "enable_prefix_caching=False"))), "enable_prefix_caching")
 check("a log without settings", f.check_loaded("P1", logs("e", "P1", ("non-default args", "x"))), "does not show")
 g = tmp / "gil.log"; g.write_text(F.read_text() + "\nThe global interpreter lock (GIL) has been enabled to load module 'x'\n"); check("the GIL came back on FT", f.check_loaded("FT4", g), "GIL")
+g.write_text(F.read_text() + "\nWARNING Serving from several processes, because of a test.\n"); check("FT fell back to processes", f.check_loaded("FT4", g), "processes"); check("FT-MP uses processes", f.check_loaded("FT-MP4", g), None)
 
 def run(conf, rep, **kw):
     return dict(key=["B", "m", conf, rep, "cell"], prompts=100, range=.8, new=1, out=16, prefix=0, c=8, batch=1, inject_rate=0, logprobs=0, seed=rep, prompt_tokens=[8, 10], failed=0, client={"busy": False}, hit_rate=.99, arrive=0) | kw
