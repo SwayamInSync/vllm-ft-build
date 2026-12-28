@@ -1,0 +1,27 @@
+Allow tokenizers 0.23.1, the first release that is safe without the GIL.
+
+transformers 4.57.6 was released before it and limits tokenizers to 0.23.0. Newer transformers require 0.23.1 or later.
+Only the version limit changes, in the package's metadata and in the table that transformers checks when it is imported.
+
+--- a/setup.py
++++ b/setup.py
+@@ -186,7 +186,7 @@
+     "timeout-decorator",
+     "tiktoken",
+     "timm<=1.0.19,!=1.0.18",
+-    "tokenizers>=0.22.0,<=0.23.0",
++    "tokenizers>=0.22.0,<0.24",
+     "torch>=2.2",
+     "torchaudio",
+     "torchvision",
+--- a/src/transformers/dependency_versions_table.py
++++ b/src/transformers/dependency_versions_table.py
+@@ -90,7 +90,7 @@
+     "timeout-decorator": "timeout-decorator",
+     "tiktoken": "tiktoken",
+     "timm": "timm<=1.0.19,!=1.0.18",
+-    "tokenizers": "tokenizers>=0.22.0,<=0.23.0",
++    "tokenizers": "tokenizers>=0.22.0,<0.24",
+     "torch": "torch>=2.2",
+     "torchaudio": "torchaudio",
+     "torchvision": "torchvision",

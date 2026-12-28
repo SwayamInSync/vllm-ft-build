@@ -2,12 +2,13 @@
 # vllm-ft on free-threaded CPython 3.14.6: the fork, with every package at stock's version (packages.txt).
 #   build_ft.sh         installs the fork as a normal package, as stock is. Use this one for benchmarks.
 #   build_ft.sh --dev   installs it from its source folder, so that Python changes take effect at once.
-# Finished steps are skipped when it runs again. Delete $FT_DIR/.done/NAME to repeat one.
+# Run it again after an update: it repeats the steps whose commit, patches or versions changed, and those that build on them.
+# An interrupted build continues with the step that did not finish. Delete $FT_DIR/.done/NAME to repeat one.
 set -euo pipefail
 . "$(dirname "$0")/common.sh"
 FORK_URL=${FORK_URL:-https://github.com/SwayamInSync/vllm.git}
 FORK_BRANCH=vllm-ft-v0.22.1
-FORK_COMMIT=${FORK_COMMIT:-58b3fa85fbc54f5ac7242ea79eaa03746595ab60}
+FORK_COMMIT=${FORK_COMMIT:-f4f2c481ff2e7f0f6442665eb817a5275c72ad52}
 MODE=package; [ "${1:-}" = --dev ] && MODE=dev
 
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}; export CUDA_PATH=$CUDA_HOME PATH=$CUDA_HOME/bin:$PATH
@@ -26,13 +27,19 @@ CPP_JOBS=$(( GB / 2 < CPUS ? GB / 2 : CPUS ))  # 2 GB per C++ compiler
 if command -v ccache >/dev/null; then export CMAKE_C_COMPILER_LAUNCHER=ccache CMAKE_CXX_COMPILER_LAUNCHER=ccache CMAKE_CUDA_COMPILER_LAUNCHER=ccache; fi
 
 PY=$FT_DIR/.venv/bin/python; SRC=$FT_DIR/src; WHEELS=$FT_DIR/wheels; LOGS=$FT_DIR/logs; DONE=$FT_DIR/.done
-P=$REPO/patches; mkdir -p "$SRC" "$WHEELS" "$LOGS" "$DONE" "$FT_DIR/fi-workspace"
+P=$REPO/patches
+export UV_EXCLUDE_NEWER=${UV_EXCLUDE_NEWER:-2026-12-26T00:00:00Z}  # build tools (setuptools, pybind11, ...) as of this day
+mkdir -p "$SRC" "$WHEELS" "$LOGS" "$DONE" "$FT_DIR/fi-workspace"
 echo "GPU types $TORCH_CUDA_ARCH_LIST, $JOBS jobs, $(nvcc --version | grep -o 'release [0-9.]*'), into $FT_DIR"
 
 python_env() {
-    uv venv "$FT_DIR/.venv" --python "cpython-$PYTHON_VERSION+freethreaded-linux-x86_64-gnu"
+    if [ -e "$FT_DIR/.venv" ] && [ ! -e "$FT_DIR/.venv/.made-by-build_ft" ]; then
+        echo "$FT_DIR/.venv was not made by this script. Move it away or set FT_DIR to another folder."; return 1
+    fi
+    uv venv --clear "$FT_DIR/.venv" --python "cpython-$PYTHON_VERSION+freethreaded-linux-x86_64-gnu"
+    touch "$FT_DIR/.venv/.made-by-build_ft"
     # Everything that has a wheel for free-threaded Python, at stock's exact version.
-    grep -viE '^(vllm|tokenizers|triton|nvidia-cudnn-frontend|fastsafetensors|torch-c-dlpack-ext|opencv-python-headless|tilelang|grpcio|openai-harmony)==' \
+    grep -viE '^(vllm|tokenizers|triton|nvidia-cudnn-frontend|fastsafetensors|torch-c-dlpack-ext|opencv-python-headless|tilelang|grpcio|openai-harmony|transformers)==' \
         "$REPO/repro/packages.txt" > "$FT_DIR/prebuilt.txt"
     uv pip install --python "$PY" --no-deps -r "$FT_DIR/prebuilt.txt"
     # Only for building, never imported while serving.
@@ -60,19 +67,22 @@ small_wheel() {
             CUDNN_PATH=$("$PY" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/nvidia/cudnn wheel "$SRC/cudnn-frontend" ;;
         opencv_python_headless-*) fetch "$1"; apply "$1" opencv-python-headless; ENABLE_HEADLESS=1 wheel "$SRC/$1" ;;
         openai_harmony-*) fetch "$1"; apply "$1" openai-harmony; wheel "$SRC/$1" ;;
+        transformers-*) fetch "$1"; apply "$1" transformers; wheel "$SRC/$1" ;;
         torch_c_dlpack_ext-*) fetch "$1"; wheel --no-build-isolation "$SRC/$1" ;;
         *) fetch "$1"; wheel "$SRC/$1" ;;
     esac
     rm -rf "${SRC:?}/$1" "$SRC/$1.tar.gz"
 }
 small_wheels() {  # all at once, each with its own log
-    local names=(cudnn-frontend tokenizers-0.23.1 tilelang-0.1.9 grpcio-1.86.1 fastsafetensors-0.5.0 openai_harmony-0.0.8 opencv_python_headless-5.1.0.95 torch_c_dlpack_ext-0.1.5) pids=() bad=0 i
+    find "$WHEELS" -name '*.whl' ! -name 'triton-*' ! -name 'vllm-*' -delete  # of an earlier version
+    local names=(cudnn-frontend tokenizers-0.23.1 tilelang-0.1.9 grpcio-1.86.1 fastsafetensors-0.5.0 openai_harmony-0.0.8 transformers-4.57.6 opencv_python_headless-5.1.0.95 torch_c_dlpack_ext-0.1.5) pids=() bad=0 i
     for n in "${names[@]}"; do ( small_wheel "$n" ) > "$LOGS/wheel-$n.log" 2>&1 & pids+=($!); done
     for i in "${!pids[@]}"; do if wait "${pids[$i]}"; then echo "${names[$i]} ok"; else echo "${names[$i]} FAILED:"; tail -15 "$LOGS/wheel-${names[$i]}.log"; bad=1; fi; done
     return $bad
 }
 
-triton_wheel() {  # release 3.6.0, stock's version, with 14 thread-safety patches
+triton_wheel() {  # release 3.6.0, stock's version, with 14 patches
+    rm -f "$WHEELS"/triton-*.whl
     checkout triton https://github.com/triton-lang/triton.git 7c56a5e40f7fd928dfd5c72902d5def0097db73a
     apply triton triton-3.6.0
     # Its build downloads a 3 GB LLVM into TRITON_HOME. That and the 9 GB of build files are deleted afterwards.
@@ -82,15 +92,22 @@ triton_wheel() {  # release 3.6.0, stock's version, with 14 thread-safety patche
 
 dependencies() {
     local f w=(); for f in "$WHEELS"/*.whl; do case ${f##*/} in vllm-*) ;; *) w+=("$f") ;; esac; done
-    uv pip install --python "$PY" --no-deps "${w[@]}"
-    "$PY" "$REPO/fixup-env.py"
+    uv pip install --python "$PY" --no-deps --reinstall "${w[@]}"
 }
 
 fork_source() {
     checkout flash-attention https://github.com/vllm-project/flash-attention.git bce29425653ec0fbc579d329883030e832d15ada
     git -C "$SRC/flash-attention" submodule update -q --init --depth 1 csrc/cutlass
     apply flash-attention flash-attention
-    git clone -q --filter=blob:none --branch "$FORK_BRANCH" "$FORK_URL" "$FT_DIR/vllm"
+    if [ -n "$(git -C "$FT_DIR/vllm" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+        echo "$FT_DIR/vllm has local changes. Commit them or move the folder away."; return 1
+    fi
+    [ -e "$FT_DIR/vllm/.git" ] || git init -q "$FT_DIR/vllm"
+    git -C "$FT_DIR/vllm" remote set-url fork "$FORK_URL" 2>/dev/null || git -C "$FT_DIR/vllm" remote add fork "$FORK_URL"
+    git -C "$FT_DIR/vllm" fetch -q --filter=blob:none fork "$FORK_BRANCH"
+    if git -C "$FT_DIR/vllm" rev-parse -q --verify HEAD >/dev/null && ! git -C "$FT_DIR/vllm" merge-base --is-ancestor HEAD "fork/$FORK_BRANCH"; then
+        echo "$FT_DIR/vllm has commits that are not on $FORK_BRANCH. Push them or move the folder away."; return 1
+    fi
     git -C "$FT_DIR/vllm" checkout -q -B "$FORK_BRANCH" "$FORK_COMMIT"
     git -C "$FT_DIR/vllm" log -1 --format='%H %s'
 }
@@ -107,12 +124,14 @@ fork_build() {
     fi
 }
 
-step python_env python_env
-step small_wheels small_wheels
-step triton_wheel triton_wheel
-step dependencies dependencies
-step fork_source fork_source
+# What each step depends on. A changed commit rebuilds the fork, a changed patch only its package and what is installed after it.
+patches_of() { for n in "$@"; do hash_of "$P/$n"/*.patch; done; }
+step python_env "$PYTHON_VERSION $(hash_of "$REPO/repro/packages.txt")" python_env
+step small_wheels "$(key python_env) $(hash_of "$REPO/repro/sources.txt") $(patches_of cudnn-frontend opencv-python-headless openai-harmony transformers) $(declare -f small_wheel)" small_wheels
+step triton_wheel "$PYTHON_VERSION $(patches_of triton-3.6.0)" triton_wheel
+step dependencies "$(key python_env) $(key small_wheels) $(key triton_wheel)" dependencies
+step fork_source "$FORK_URL $FORK_COMMIT $(patches_of flash-attention)" fork_source
 rm -f "$DONE"/fork_build_$([ $MODE = dev ] && echo package || echo dev)  # one install replaces the other
-step fork_build_$MODE fork_build
-"$PY" -B "$REPO/repro/check_env.py"
+step fork_build_$MODE "$(key dependencies) $(key fork_source) $TORCH_CUDA_ARCH_LIST" fork_build
+FORK_COMMIT=$FORK_COMMIT "$PY" -B "$REPO/repro/check_env.py"
 echo "vllm-ft is ready in $FT_DIR"

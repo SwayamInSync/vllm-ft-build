@@ -1,7 +1,7 @@
 """Is this environment vllm-ft as documented? Run with the fork's own Python; build_ft.sh does it at the end.
 
 Checks the interpreter, every package version against stock's list, the installed fork against its source commit,
-and that the GIL stays off with PYTHON_GIL unset while everything the server imports is loaded."""
+and which modules of the server would turn the GIL on. PYTHON_GIL=0 stops them, so the server needs it. Only the known ones may."""
 import filecmp, importlib.metadata as md, os, re, subprocess as sp, sys, sysconfig
 from pathlib import Path
 
@@ -20,22 +20,37 @@ for k in sorted(want.keys() | have.keys()):
     elif got is None: bad.append(f"missing package {k}=={exp}")
     elif (got.split("+")[0] if k in DIFFERENT else got) != exp and not (k == "vllm" and got.startswith("0.1.dev")): bad.append(f"{k} is {got}, expected {exp}")
 
+COMPILED = ["_C", "_C_stable_libtorch", "_moe_C", "cumem_allocator", "spinloop", "vllm_flash_attn._vllm_fa2_C"]  # what declares that it does not need the GIL
 git = lambda *a: sp.run(["git", "-C", str(FT / "vllm"), *a], capture_output=True, text=True).stdout.strip()
-probe = """import sys, vllm, vllm.entrypoints.cli.main, vllm.entrypoints.openai.api_server, vllm.v1.worker.gpu_worker, vllm.v1.worker.gpu_model_runner
-import torch, triton, tokenizers, openai_harmony, xgrammar, tiktoken, vllm._C, vllm.vllm_flash_attn._vllm_fa2_C
-print(vllm.__file__, sys._is_gil_enabled(), torch.__version__, torch.version.cuda, sep="|")"""
+# These do not declare that they work without the GIL. vLLM uses OpenCV for videos and for some picture models, each call with
+# data of its own, gRPC to send traces, from one thread, and fastsafetensors only to load weights, if asked to. FlashInfer loads
+# the other two for Blackwell GPUs.
+KNOWN = {"cv2", "grpc", "fastsafetensors", "cudnn", "cutlass"}
+probe = """import sys
+for name in sys.argv[1:]: sys.modules[name] = None  # leave it out, to see what else turns the GIL on
+import vllm, vllm.entrypoints.cli.main, vllm.entrypoints.openai.api_server, vllm.v1.worker.gpu_worker, vllm.v1.worker.gpu_model_runner
+import importlib, torch, triton, tokenizers, openai_harmony, xgrammar, tiktoken, vllm.v1.threaded.server
+for name in %r: importlib.import_module("vllm." + name)
+print(vllm.__file__, sys._is_gil_enabled(), torch.__version__, torch.version.cuda, sep="|")""" % COMPILED
 env = {k: v for k, v in os.environ.items() if k not in ("PYTHON_GIL", "PYTHONPATH")} | {"VLLM_USE_DEEP_GEMM": "0"}
-r = sp.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd="/", env=env)
+found = set()
+while True:
+    r = sp.run([sys.executable, "-c", probe, *sorted(found)], capture_output=True, text=True, cwd="/", env=env)
+    m = re.search(r"load module '([^'.]+)", r.stderr); name = m and m[1]
+    if r.returncode or name not in KNOWN - found: break
+    found.add(name)
 if r.returncode: bad.append("the server's modules do not import:\n" + r.stderr[-1500:])
 else:
     where, gil, torch, cuda = r.stdout.strip().splitlines()[-1].split("|"); where = Path(where).parent
-    if gil != "False": bad.append("a module turned the GIL on: " + "; ".join(re.findall(r"load module '([^']+)'", r.stderr)))
+    if gil != "False": bad.append(f"a module turns the GIL on that is not on the list of known ones: {name}")
     src = FT / "vllm/vllm"
     if where.resolve() != src.resolve():
         files = [f for f in git("ls-files", "vllm").splitlines() if f.endswith(".py")]
         changed = [f for f in files if not (where.parent / f).exists() or not filecmp.cmp(where.parent / f, FT / "vllm" / f, shallow=False)]
         if not files or changed: bad.append(f"{len(changed)} of {len(files)} installed Python files differ from the source: {changed[:3]}")
+    if (commit := os.environ.get("FORK_COMMIT")) and git("rev-parse", "HEAD") != commit: bad.append(f"the source is at {git('rev-parse', '--short', 'HEAD')}, not at {commit[:10]}")
     if dirty := git("status", "--porcelain", "--untracked-files=no"): bad.append("the fork's source has local changes:\n" + dirty)
 print("\n".join(["PROBLEMS:", *bad]) if bad else f"OK: CPython {sys.version.split()[0]} without the GIL, {len(want)} packages at stock's versions except tokenizers {have['tokenizers']}, "
+      f"start it with PYTHON_GIL=0 because of {', '.join(sorted(found)) or 'nothing'}, "
       f"torch {torch}, fork at {git('rev-parse', '--short', 'HEAD')} installed as a {'source folder' if where.resolve() == src.resolve() else 'package'}")
 sys.exit(bool(bad))
