@@ -4,7 +4,7 @@ vllm-ft is vLLM 0.22.1 changed to run on free-threaded Python: the API servers a
 
 | | Stock | vllm-ft |
 |---|---|---|
-| vLLM | 0.22.1 from PyPI, untouched | [branch `vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), 79 commits on 0.22.1 |
+| vLLM | 0.22.1 from PyPI, untouched | [branch `vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1), 80 commits on 0.22.1 |
 | Python | CPython 3.14.6 with the GIL | CPython 3.14.6 free-threaded, GIL off |
 | Packages | as `pip install vllm==0.22.1` gives them, pinned in [`packages.txt`](packages.txt) | the same versions, except tokenizers 0.23.1 (stock's 0.22.2 is not thread-safe). **Six are built from source with small patches** for free-threaded Python: Triton, FlashAttention, openai-harmony, transformers, cudnn-frontend and OpenCV, see [`patches/`](../patches). Four more are only rebuilt |
 | Installed as | a package | a package |
