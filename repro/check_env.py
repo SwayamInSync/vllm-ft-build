@@ -32,7 +32,7 @@ import vllm, vllm.entrypoints.cli.main, vllm.entrypoints.openai.api_server, vllm
 import importlib, torch, triton, tokenizers, openai_harmony, xgrammar, tiktoken, vllm.v1.threaded.server
 for name in %r: importlib.import_module("vllm." + name)
 print(vllm.__file__, sys._is_gil_enabled(), torch.__version__, torch.version.cuda, sep="|")""" % COMPILED
-env = {k: v for k, v in os.environ.items() if k not in ("PYTHON_GIL", "PYTHONPATH")} | {"VLLM_USE_DEEP_GEMM": "0"}
+env = {k: v for k, v in os.environ.items() if k not in ("PYTHON_GIL", "PYTHONPATH", "PYTHONWARNINGS")} | {"VLLM_USE_DEEP_GEMM": "0"}
 found = set()
 while True:
     r = sp.run([sys.executable, "-c", probe, *sorted(found)], capture_output=True, text=True, cwd="/", env=env)
