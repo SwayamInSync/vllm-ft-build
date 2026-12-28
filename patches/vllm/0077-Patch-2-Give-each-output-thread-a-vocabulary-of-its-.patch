@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:46:53 +0530
+Subject: [PATCH] Patch 2: Give each output thread a vocabulary of its own
+
+---
+ tests/v1/threaded/test_renderer.py | 19 ++++++++++++++++++-
+ vllm/tokenizers/hf.py              | 19 +++++++++++++++++--
+ vllm/v1/threaded/async_llm.py      |  3 ++-
+ vllm/v1/threaded/output.py         |  8 ++++++--
+ 4 files changed, 43 insertions(+), 6 deletions(-)
+
+diff --git a/tests/v1/threaded/test_renderer.py b/tests/v1/threaded/test_renderer.py
+index 8487d3a13d..a57277a25a 100644
+--- a/tests/v1/threaded/test_renderer.py
++++ b/tests/v1/threaded/test_renderer.py
+@@ -25,7 +25,12 @@ from vllm.renderers import base as renderer_module
+ from vllm.renderers.hf import HfRenderer
+ from vllm.renderers.params import TokenizeParams
+ from vllm.tokenizers.detokenizer_utils import convert_ids_list_to_tokens
+-from vllm.tokenizers.hf import _copy_for_one_thread, get_cached_tokenizer
++from vllm.tokenizers.hf import (
++    _copy_for_one_thread,
++    copy_with_own_vocabulary,
++    get_cached_tokenizer,
++    maybe_make_thread_pool,
++)
+ 
+ GIB = 1 << 30
+ 
+@@ -155,6 +160,18 @@ def test_a_copy_for_a_thread_has_its_own_settings(model):
+     assert copy.get_vocab() == original.get_vocab()
+ 
+ 
++def test_an_output_thread_shares_no_vocabulary():
++    pool = get_cached_tokenizer(word_tokenizer())
++    maybe_make_thread_pool(pool, 2)
++    light, own = _copy_for_one_thread(pool.original), copy_with_own_vocabulary(pool)
++    assert own.encode("w1 w0") == pool.encode("w1 w0") and own.decode([3]) == "w3"
++    pool._tokenizer.model.unk_token = "w5"
++    assert light._tokenizer.model.unk_token == "w5"
++    assert own._tokenizer.model.unk_token == "w0"
++    assert copy_with_own_vocabulary(own) is not own
++    assert copy_with_own_vocabulary(None) is None
++
++
+ def test_the_text_of_a_token_is_decoded_once():
+     calls = []
+ 
+diff --git a/vllm/tokenizers/hf.py b/vllm/tokenizers/hf.py
+index 8ff744a537..1834bc051d 100644
+--- a/vllm/tokenizers/hf.py
++++ b/vllm/tokenizers/hf.py
+@@ -19,9 +19,9 @@ _T = TypeVar("_T", bound=TokenizerLike)
+ 
+ 
+ class ThreadSafeHFTokenizerMixin:
+-    """Mixin class for thread-safe HF fast tokenizers."""
++    """The tokenizer passes each call on to one of several copies."""
+ 
+-    pass
++    original: PreTrainedTokenizerFast  # what they were copied from
+ 
+ 
+ def _copy_for_one_thread(tokenizer: PreTrainedTokenizerFast) -> PreTrainedTokenizerFast:
+@@ -52,6 +52,19 @@ def _copy_for_one_thread(tokenizer: PreTrainedTokenizerFast) -> PreTrainedTokeni
+     return result
+ 
+ 
++def copy_with_own_vocabulary(tokenizer: _T) -> _T:
++    """A copy that shares nothing, for a thread that decodes all the time.
++
++    `tokenizers` locks the vocabulary for every token that it looks up, so threads that
++    share one wait for each other: eight of them decode four times as many tokens with
++    copies like this. For tokenizing it makes no measurable difference."""
++    if isinstance(tokenizer, ThreadSafeHFTokenizerMixin):
++        tokenizer = tokenizer.original  # type: ignore[assignment]
++    if isinstance(tokenizer, PreTrainedTokenizerFast):
++        return copy.deepcopy(tokenizer)
++    return tokenizer
++
++
+ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
+     """
+     If `tokenizer` is a `PreTrainedTokenizerFast`, modify the tokenizer
+@@ -87,6 +100,8 @@ def maybe_make_thread_pool(tokenizer: _T, copies: int = 1):
+             tokenizer_pool.put(tok)
+ 
+     class TokenizerPool(tokenizer.__class__, ThreadSafeHFTokenizerMixin):  # type: ignore
++        original = og_tokenizer
++
+         def apply_chat_template(self, *args, **kwargs):
+             with _borrow_from_pool() as tok:
+                 return tok.apply_chat_template(*args, **kwargs)
+diff --git a/vllm/v1/threaded/async_llm.py b/vllm/v1/threaded/async_llm.py
+index e8b5e44c98..df57b31d35 100644
+--- a/vllm/v1/threaded/async_llm.py
++++ b/vllm/v1/threaded/async_llm.py
+@@ -6,6 +6,7 @@ import sys
+ from vllm.engine.arg_utils import AsyncEngineArgs
+ from vllm.logger import init_logger
+ from vllm.renderers import BaseRenderer
++from vllm.tokenizers.hf import copy_with_own_vocabulary
+ from vllm.usage.usage_lib import UsageContext
+ from vllm.utils.async_utils import cancel_task_threadsafe
+ from vllm.v1.engine import EngineCoreOutputs
+@@ -68,7 +69,7 @@ class ThreadedAsyncLLM(AsyncLLM):
+ 
+     def _create_output_processor(self) -> OutputProcessor:
+         return OutputProcessor(
+-            self.renderer.tokenizer,
++            copy_with_own_vocabulary(self.renderer.tokenizer),
+             log_stats=self.log_stats,
+             stream_interval=self.vllm_config.scheduler_config.stream_interval,
+             tracing_enabled=self.observability_config.otlp_traces_endpoint is not None,
+diff --git a/vllm/v1/threaded/output.py b/vllm/v1/threaded/output.py
+index 0979bee488..323a722dd1 100644
+--- a/vllm/v1/threaded/output.py
++++ b/vllm/v1/threaded/output.py
+@@ -5,6 +5,7 @@ import queue
+ import threading
+ import time
+ from collections.abc import Callable, Iterable
++from concurrent.futures import ThreadPoolExecutor
+ from functools import partial
+ from typing import TYPE_CHECKING, Any
+ 
+@@ -223,8 +224,11 @@ class ThreadedOutputProcessor:
+         self._groups: dict[str, AnswerGroup] = {}
+         # Shared, because the children of a request can be on several threads.
+         self._parent_requests: dict[str, ParentRequest] = {}
+-        for engine in client.engine_ranks_managed:
+-            processor = create_processor()
++        engines = client.engine_ranks_managed
++        # At once, because each of them copies the tokenizer.
++        with ThreadPoolExecutor(len(engines)) as pool:
++            processors = list(pool.map(lambda _: create_processor(), engines))
++        for engine, processor in zip(engines, processors):
+             processor.parent_requests = self._parent_requests
+             client.output_threads.append(
+                 OutputThread(

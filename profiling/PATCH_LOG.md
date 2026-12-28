@@ -30,7 +30,7 @@ Everything that makes this work is in one package, `vllm/v1/threaded/`. The engi
 | Patch | Major change | In one line | Commits |
 |---|---|---|---|
 | 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) (`threaded/__init__.py` explains the parts) | The port itself | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57, 59, 60, 71, 74, 75 |
-| 2 | [**Output threads**](#patch-2-output-threads) | One thread per engine and API server turns tokens into text | 9, 12, 23, 33, 49, 50, 63, 64 |
+| 2 | [**Output threads**](#patch-2-output-threads) | One thread per engine and API server turns tokens into text | 9, 12, 23, 33, 49, 50, 63, 64, 76, 77 |
 | 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | What vLLM keeps once per process exists once per GPU | 3, 8, 31, 32, 65, 66 |
 | 4 | [**Keep the GIL off**](#patch-4-keep-the-gil-off) | vLLM's own modules declare that they do not need it, and the server checks it | 26, 27, 28, 62, 67 |
 | 5 | [**Count token ranks without `torch.compile`**](#patch-5-count-token-ranks-without-torchcompile) | Logprobs no longer stop every thread | 25, 68 |
@@ -64,7 +64,11 @@ Every API server has one thread per engine that turns tokens into text and logpr
 
 **The text of a token is decoded once** (`detokenizer_utils.py`). vLLM asks the tokenizer for the text of every single logprob. Until 28 December eight threads shared that work. Now one thread is enough. RTX 2060, SmolLM2-360M, 128 streams with 20 logprobs, one GPU and one API server: 85 → 128 requests/s with 3.3 instead of 5.4 CPU cores.
 
-**Copies of a tokenizer share their vocabulary** (`tokenizers/hf.py`). Each thread needs truncation settings of its own, not a vocabulary of its own. 16 copies of Qwen3's tokenizer took 9.4 s and 950 MB, now each takes 3 ms and almost no memory. The token IDs are the same, and tokenizing is as fast.
+**The text of an answer starts from the end of its prompt** (`detokenizer.py`, `test_decode_stream_seed.py`). vLLM 0.22.1 decodes the whole prompt, twice, before the first token of an answer: 100 ms of CPU for a prompt of 100,000 tokens. The last few tokens are enough. This is upstream's [#67153](https://github.com/vllm-project/vllm/pull/67153), merged in November 2026, with its tests. **It is not a gain of free threading,** stock will have it too in a later version.
+
+**The threads that tokenize share a vocabulary** (`tokenizers/hf.py`). Each needs truncation settings of its own, not a vocabulary of its own. 16 copies of Qwen3's tokenizer took 9.4 s and 950 MB, now each takes 3 ms and almost no memory. The token IDs are the same, and tokenizing is as fast.
+
+**Each output thread has a vocabulary of its own.** `tokenizers` locks the vocabulary for every token it looks up. Eight threads that share one decode 1.9 million tokens per second, with copies of their own 7 to 8 million. The threads make their copies at the same time, at the start.
 
 ## Patch 3: Several GPUs in one process
 
