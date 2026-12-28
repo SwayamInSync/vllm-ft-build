@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:54:20 +0530
+Subject: [PATCH] Patch 12: Give compiled code plain tensors in place of vLLM's
+ parameters
+
+---
+ tests/v1/threaded/test_executor.py    | 17 +++++++++++++++++
+ vllm/compilation/piecewise_backend.py | 17 ++++++++++++++++-
+ 2 files changed, 33 insertions(+), 1 deletion(-)
+
+diff --git a/tests/v1/threaded/test_executor.py b/tests/v1/threaded/test_executor.py
+index a867e8fee5..42e36c2633 100644
+--- a/tests/v1/threaded/test_executor.py
++++ b/tests/v1/threaded/test_executor.py
+@@ -11,6 +11,7 @@ import numpy as np
+ import pytest
+ import torch
+ 
++from vllm.compilation.piecewise_backend import as_plain_tensors
+ from vllm.model_executor.parameter import BasevLLMParameter
+ from vllm.sampling_params import SamplingParams
+ from vllm.v1.core.sched.output import GrammarOutput, NewRequestData
+@@ -171,3 +172,19 @@ def test_vllm_s_parameters_are_plain_tensors_for_torch():
+     has_override = torch.overrides.has_torch_function
+     assert has_override((weight,)) == has_override((plain,))
+     assert type(weight + 1) is torch.Tensor
++
++
++def test_compiled_code_gets_plain_tensors():
++    class Override(torch.nn.Parameter):
++        """Another library's parameter, which is not vLLM's to replace."""
++
++    weight = torch.Tensor._make_subclass(BasevLLMParameter, torch.zeros(2, 2))
++    other = torch.Tensor._make_subclass(Override, torch.zeros(2))
++    hidden = torch.zeros(2)
++    plain = as_plain_tensors((weight, other, hidden, 5))
++    assert type(plain[0]) is torch.Tensor
++    assert plain[1] is other and plain[2] is hidden and plain[3] == 5
++    weight.fill_(1)  # an update in place, and one that replaces the memory
++    assert plain[0].sum() == 4
++    weight.data = torch.full((2, 2), 3.0)
++    assert as_plain_tensors((weight,))[0].sum() == 12
+diff --git a/vllm/compilation/piecewise_backend.py b/vllm/compilation/piecewise_backend.py
+index b647e0d858..a669e4ed73 100644
+--- a/vllm/compilation/piecewise_backend.py
++++ b/vllm/compilation/piecewise_backend.py
+@@ -19,6 +19,7 @@ from vllm.compilation.backends import VllmBackend
+ from vllm.config import VllmConfig
+ from vllm.config.utils import Range
+ from vllm.logger import init_logger
++from vllm.model_executor.parameter import BasevLLMParameter
+ 
+ logger = init_logger(__name__)
+ 
+@@ -76,6 +77,20 @@ def create_concrete_args(graph: fx.GraphModule, size: int) -> list[Any]:
+     return args
+ 
+ 
++def as_plain_tensors(args: tuple[Any, ...]) -> list[Any]:
++    """Replace vLLM's parameters by plain tensors with the same memory.
++
++    PyTorch looks up in each operation whether the class of a parameter overrides it.
++    vLLM's classes only add what loading the weights needs, and compiled code has no
++    use for that. On free-threaded Python these lookups make engines that share a
++    process wait for each other."""
++    with torch._C.DisableTorchFunctionSubclass():  # reading `data` is an operation too
++        return [
++            arg.data if issubclass(type(arg), BasevLLMParameter) else arg
++            for arg in args
++        ]
++
++
+ @dataclasses.dataclass
+ class RangeEntry:
+     compile_range: Range
+@@ -377,4 +392,4 @@ class PiecewiseBackend:
+             "PiecewiseBackend.__init__. "
+             f"range_entry={range_entry.compile_range}"
+         )
+-        return range_entry.runnable(*args)
++        return range_entry.runnable(*as_plain_tensors(args))

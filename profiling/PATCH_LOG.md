@@ -40,7 +40,7 @@ Everything that makes this work is in one package, `vllm/v1/threaded/`. The engi
 | 9 | [**Shared tokenizing threads**](#patch-9-shared-tokenizing-threads) | Every prompt is its own job, for all API servers | 53 |
 | 10 | [**Shared picture preparation**](#patch-10-shared-picture-preparation) | One cache and one set of threads for all API servers | 54, 55, 69 |
 | 11 | [**No garbage from requests with several prompts**](#patch-11-no-garbage-from-requests-with-several-prompts) | The server no longer stands still while Python collects garbage | 56, 73 |
-| 12 | [**Launch kernels without shared lookups**](#patch-12-launch-kernels-without-shared-lookups) | Two engines no longer wait for each other while they start GPU operations | 58, 70 |
+| 12 | [**Launch kernels without shared lookups**](#patch-12-launch-kernels-without-shared-lookups) | Two engines no longer wait for each other while they start GPU operations | 58, 70, 78, 79 |
 
 Patches 7, 8, 9 and 10 are part of the package and the renderer, so commit 71 holds their present form.
 
@@ -119,8 +119,13 @@ vLLM merges the answers of one request in a function that used to leave referenc
 
 ## Patch 12: Launch kernels without shared lookups
 
+PyTorch looks up attributes by name in every GPU operation that Python starts, and makes a new string for the name each time. Free-threaded Python keeps such lookups in one cache for all threads and compares names by address, so these never match. Each one takes the slow way and throws out another entry. [PyTorch #210098](https://github.com/pytorch/pytorch/pull/210098) removes the cause in a later version than the one that vLLM 0.22.1 uses. Until then:
+
+- **The launcher gets addresses instead of tensors** (`threaded/torch_backports.py`), so it does not look for `data_ptr`. Also with one engine since 28 December: without it, 16 users with one-token requests got 7% fewer answers on an H200.
+- **Compiled code gets plain tensors instead of vLLM's parameters** (`piecewise_backend.py`), so PyTorch does not look for `__torch_function__`. The classes of the parameters only matter while the weights are loaded.
 - **vLLM's parameters no longer override torch functions.** The method did nothing, but torch called it for every operation. Upstream deleted it in [#63785](https://github.com/vllm-project/vllm/pull/63785). `parameter.py`
-- **A backport for PyTorch 2.11** (`threaded/torch_backports.py`), used with several engines: the launcher gets addresses instead of tensors ([#210098](https://github.com/pytorch/pytorch/pull/210098)), and compiled helper functions that all engines call are safe for several threads.
+
+With several engines, `torch_backports.py` also makes compiled helper functions safe for several threads.
 
 **Taken out:** switching PyTorch's checks for overridden functions off during the whole forward pass. It broke mixture-of-experts models.
 

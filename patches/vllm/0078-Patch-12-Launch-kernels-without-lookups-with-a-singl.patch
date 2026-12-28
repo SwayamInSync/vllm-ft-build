@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 23:54:20 +0530
+Subject: [PATCH] Patch 12: Launch kernels without lookups with a single engine
+ too
+
+---
+ tests/v1/threaded/test_executor.py  |  2 ++
+ vllm/v1/threaded/engine.py          |  3 +--
+ vllm/v1/threaded/torch_backports.py | 12 +++++++-----
+ 3 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/tests/v1/threaded/test_executor.py b/tests/v1/threaded/test_executor.py
+index 4cbfe7ed6e..a867e8fee5 100644
+--- a/tests/v1/threaded/test_executor.py
++++ b/tests/v1/threaded/test_executor.py
+@@ -161,6 +161,8 @@ def test_backports_are_for_one_version_of_torch(monkeypatch):
+     monkeypatch.setattr(torch, "__version__", "2.11.1+cu130")
+     torch_backports.install(2)
+     assert calls == [(), (2,)]
++    torch_backports.install(1)  # one engine also launches kernels
++    assert calls == [(), (2,), ()]
+ 
+ 
+ def test_vllm_s_parameters_are_plain_tensors_for_torch():
+diff --git a/vllm/v1/threaded/engine.py b/vllm/v1/threaded/engine.py
+index cb254401e8..b20ed5178e 100644
+--- a/vllm/v1/threaded/engine.py
++++ b/vllm/v1/threaded/engine.py
+@@ -267,8 +267,7 @@ class EnginePool:
+         return config
+ 
+     def start(self) -> None:
+-        if len(self.engines) > 1:
+-            torch_backports.install(len(self.engines))
++        torch_backports.install(len(self.engines))
+         # One after another: some state is still global while a model is loaded, for
+         # example the default data type.
+         for engine in self.engines:
+diff --git a/vllm/v1/threaded/torch_backports.py b/vllm/v1/threaded/torch_backports.py
+index 9814308fae..5bb4f48d18 100644
+--- a/vllm/v1/threaded/torch_backports.py
++++ b/vllm/v1/threaded/torch_backports.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+-"""Fixes from newer PyTorch versions that several engines in one process need.
++"""Fixes from newer PyTorch versions that engines on threads of one process need.
+ 
+ Each one says which versions it is for, does nothing in others, and can be deleted
+ when vLLM requires a version that has it."""
+@@ -39,7 +39,8 @@ def install(engines: int) -> None:
+         )
+         return
+     _launch_kernels_without_lookups()
+-    _share_compiled_functions(engines)
++    if engines > 1:
++        _share_compiled_functions(engines)
+ 
+ 
+ def _launch_kernels_without_lookups() -> None:
+@@ -48,9 +49,10 @@ def _launch_kernels_without_lookups() -> None:
+     A step without a CUDA graph launches each kernel from Python. PyTorch's launcher
+     then asks every tensor for `data_ptr`, with a new string each time. CPython keeps
+     such lookups in a cache that all threads share and compares the names by address,
+-    so each lookup misses and replaces an entry of another engine, which only that
+-    engine's thread may free. The engines wait for each other thousands of times per
+-    step. The launcher also takes addresses, and those need no lookup."""
++    so each lookup misses, takes the slow way and replaces an entry. That makes a step
++    of a single engine a tenth longer. With several engines the entry often belongs to
++    another one, and only that engine's thread may free it, so they also wait for each
++    other. The launcher takes addresses as well, and those need no lookup."""
+     StaticallyLaunchedCudaKernel.run = _run_kernel_with_addresses  # type: ignore[method-assign]
+ 
+ 
