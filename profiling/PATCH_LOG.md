@@ -62,7 +62,7 @@ Patches 7, 8, 9 and 10 are part of the package and the renderer, so commit 71 ho
 
 Every API server has one thread per engine that turns tokens into text and logprobs. It alone touches the requests it handles, so it needs no locks, and the event loop never waits for it. All outputs of a step wake the event loop once. `threaded/output.py`
 
-**The text of a token is decoded once** (`detokenizer_utils.py`). vLLM asks the tokenizer for the text of every single logprob. Until 28 December eight threads shared that work. Now one thread is enough. RTX 2060, 128 streams with 20 logprobs, one GPU and one API server: 65 → 112 requests/s with 3.4 instead of 5.4 CPU cores.
+**The text of a token is decoded once** (`detokenizer_utils.py`). vLLM asks the tokenizer for the text of every single logprob. Until 28 December eight threads shared that work. Now one thread is enough. RTX 2060, SmolLM2-360M, 128 streams with 20 logprobs, one GPU and one API server: 85 → 128 requests/s with 3.3 instead of 5.4 CPU cores.
 
 **Copies of a tokenizer share their vocabulary** (`tokenizers/hf.py`). Each thread needs truncation settings of its own, not a vocabulary of its own. 16 copies of Qwen3's tokenizer took 9.4 s and 950 MB, now each takes 3 ms and almost no memory. The token IDs are the same, and tokenizing is as fast.
 
@@ -163,4 +163,4 @@ More are in `test_async_utils.py` and `test_batched_count_greater_than.py`. vLLM
 | Date | Change |
 |---|---|
 | Feb to 26 Dec 2026 | See [PATCH_LOG_HISTORY.md](PATCH_LOG_HISTORY.md) |
-| 28 Dec 2026 | **Review of all patches, then rebuilt.** One package around stock's engine loop instead of modules between stock's classes, one option instead of eighteen, 770 changed lines in stock's files instead of 4,500. Patch 6, the hidden modules, the span recorder and the last experiment are out |
+| 28 Dec 2026 | **Review of all patches, then rebuilt.** One package around stock's engine loop instead of modules between stock's classes, one option instead of eighteen, 770 changed lines in stock's files instead of 4,500. Patch 6, the hidden modules, the span recorder and the last experiment are out. Compared with the fork before, on 2× RTX 2060 and with five kinds of load, nothing got slower |
