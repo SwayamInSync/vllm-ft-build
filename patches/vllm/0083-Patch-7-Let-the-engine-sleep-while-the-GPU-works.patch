@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:38:42 +0530
+Subject: [PATCH] Patch 7: Let the engine sleep while the GPU works
+
+---
+ tests/v1/threaded/test_executor.py | 22 +++++++++++++++++++++-
+ vllm/v1/outputs.py                 |  4 ++++
+ vllm/v1/threaded/executor.py       |  6 ++++++
+ vllm/v1/worker/gpu/async_utils.py  |  6 ++++++
+ vllm/v1/worker/gpu_model_runner.py |  6 ++++++
+ 5 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/tests/v1/threaded/test_executor.py b/tests/v1/threaded/test_executor.py
+index 8ea17ec91c..3ad1cf98e1 100644
+--- a/tests/v1/threaded/test_executor.py
++++ b/tests/v1/threaded/test_executor.py
+@@ -5,7 +5,7 @@
+ import sys
+ import threading
+ import time
+-from concurrent.futures import ThreadPoolExecutor
++from concurrent.futures import Future, ThreadPoolExecutor
+ from types import SimpleNamespace
+ 
+ import numpy as np
+@@ -24,6 +24,7 @@ from vllm.v1.threaded import torch_backports
+ from vllm.v1.threaded.executor import (
+     ModelThread,
+     ModelThreadExecutor,
++    StepFuture,
+     executor_class_for,
+ )
+ 
+@@ -70,6 +71,25 @@ def executor(monkeypatch):
+     assert not result.model_thread._thread.is_alive()
+ 
+ 
++def test_the_engine_sleeps_until_the_gpu_has_finished(monkeypatch):
++    looks = iter([False, False, True])
++
++    class OnTheGPU(Output):
++        def is_ready(self):
++            return next(looks)
++
++        def get_output(self):
++            assert next(looks, None) is None  # it never waits inside
++            return "tokens"
++
++    sleeps = []
++    monkeypatch.setattr(executor_module, "time", SimpleNamespace(sleep=sleeps.append))
++    call = Future()
++    call.set_result(OnTheGPU())
++    assert StepFuture(call, single_value=True).result() == "tokens"
++    assert len(sleeps) == 2
++
++
+ def test_the_model_is_built_and_run_on_one_thread(executor):
+     worker = executor.driver_worker
+     step = executor.execute_model("step", non_block=True)
+diff --git a/vllm/v1/outputs.py b/vllm/v1/outputs.py
+index 9703dfa9e7..353cc05944 100644
+--- a/vllm/v1/outputs.py
++++ b/vllm/v1/outputs.py
+@@ -292,6 +292,10 @@ class AsyncModelRunnerOutput(ABC):
+         """
+         pass
+ 
++    def is_ready(self) -> bool:
++        """Whether the GPU has finished, for callers that want to wait themselves."""
++        return True
++
+ 
+ @dataclass
+ class DraftTokenIds:
+diff --git a/vllm/v1/threaded/executor.py b/vllm/v1/threaded/executor.py
+index 6afae5d10a..eace84f187 100644
+--- a/vllm/v1/threaded/executor.py
++++ b/vllm/v1/threaded/executor.py
+@@ -23,6 +23,10 @@ from vllm.v1.serial_utils import run_method
+ # Workers of several GPUs wait in the same way, see SpinCondition in shm_broadcast.py.
+ _POLL_S = 0.05
+ 
++# How long the engine sleeps between two looks at the GPU. CUDA's own wait looks all the
++# time, which slows down the threads that launch steps and answer requests.
++_GPU_POLL_S = 50e-6
++
+ 
+ class ModelThread:
+     """Runs calls one after another on a thread of its own."""
+@@ -88,6 +92,8 @@ class StepFuture(Future):
+             try:
+                 output = self._call.result()
+                 if isinstance(output, AsyncModelRunnerOutput):
++                    while not output.is_ready():
++                        time.sleep(_GPU_POLL_S)
+                     output = output.get_output()
+                 self.set_result(output if self._single_value else [output])
+             except Exception as exc:
+diff --git a/vllm/v1/worker/gpu/async_utils.py b/vllm/v1/worker/gpu/async_utils.py
+index b3d6f5e4d9..eca327e1df 100644
+--- a/vllm/v1/worker/gpu/async_utils.py
++++ b/vllm/v1/worker/gpu/async_utils.py
+@@ -45,6 +45,9 @@ class AsyncOutput(AsyncModelRunnerOutput):
+             }
+             self.copy_event.record(copy_stream)
+ 
++    def is_ready(self) -> bool:
++        return self.copy_event.query()
++
+     def get_output(self) -> ModelRunnerOutput:
+         self.copy_event.synchronize()
+ 
+@@ -92,6 +95,9 @@ class AsyncPoolingOutput(AsyncModelRunnerOutput):
+                 self.is_valid_cpu = None
+             self.copy_event.record(copy_stream)
+ 
++    def is_ready(self) -> bool:
++        return self.copy_event.query()
++
+     def get_output(self) -> ModelRunnerOutput:
+         pooler_output = list(self.pooler_output_cpu.unbind(dim=0))
+         self.copy_event.synchronize()
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 80c3caa003..78edd96acd 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -283,6 +283,9 @@ class AsyncGPUModelRunnerOutput(AsyncModelRunnerOutput):
+             )
+             self.async_copy_ready_event.record()
+ 
++    def is_ready(self) -> bool:
++        return self.async_copy_ready_event.query()
++
+     def get_output(self) -> ModelRunnerOutput:
+         """Copy the device tensors to the host and return a ModelRunnerOutput.
+ 
+@@ -392,6 +395,9 @@ class AsyncGPUPoolingModelRunnerOutput(AsyncModelRunnerOutput):
+             )
+             self.async_copy_ready_event.record()
+ 
++    def is_ready(self) -> bool:
++        return self.async_copy_ready_event.query()
++
+     def get_output(self) -> ModelRunnerOutput:
+         """Copy the device tensors to the host and return a ModelRunnerOutput.
+         This function blocks until the copy is finished.

@@ -3,7 +3,7 @@
 What differs between stock vLLM 0.22.1 and our fork, in plain words. **Update it in the same sitting as any code change**, then run `python3 patch_log_check.py`, which fails if a changed file, an option, a commit or a patch file is missing here.
 
 - **Base:** vLLM 0.22.1 (`0decac0d96`). **Source:** branch [`vllm-ft-v0.22.1`](https://github.com/SwayamInSync/vllm/tree/vllm-ft-v0.22.1). [`patches/vllm/`](../patches/vllm/) keeps every commit as a file with the same number.
-- **A patch is one major change** and can take several commits. A commit's title names its patch, for example "Patch 10: …". Other titles start with "Profiling", "Experiment" or "Cleanup". A new major change gets the next number, 13. A fix goes under the patch it belongs to.
+- **A patch is one major change** and can take several commits. A commit's title names its patch, for example "Patch 10: …". Other titles start with "Profiling", "Experiment" or "Cleanup". A new major change gets the next number, 14. A fix goes under the patch it belongs to.
 - **Rebuilt on 28 December 2026** after a review of every patch. The ideas stayed, most of the code is new. Commits 1 to 60 and their measurements are described in [PATCH_LOG_HISTORY.md](PATCH_LOG_HISTORY.md).
 - **Authors:** Amineh Dadsetan and Neil Schemenauer wrote the first commits and nine of the Triton patches, SwayamInSync the rest.
 - **How to build and test it:** [`repro/README.md`](../repro/README.md). **For users:** `docs/serving/free_threading.md` in the fork.
@@ -25,22 +25,23 @@ Everything that makes this work is in one package, `vllm/v1/threaded/`. The engi
 5. The engine thread schedules the step, and a model thread runs it (patch 7), with that GPU's own graphs and scratch memory (patch 3).
 6. An output thread turns the tokens into text and wakes the API server once for all outputs of the step (patch 2).
 
-## The twelve patches
+## The thirteen patches
 
 | Patch | Major change | In one line | Commits |
 |---|---|---|---|
 | 1 | [**Engines and API servers in one process**](#patch-1-engines-and-api-servers-in-one-process) (`threaded/__init__.py` explains the parts) | The port itself | 6, 15, 16, 24, 34, 36, 37, 39, 40, 51, 52, 57, 59, 60, 71, 74, 75, 80 |
 | 2 | [**Output threads**](#patch-2-output-threads) | One thread per engine and API server turns tokens into text | 9, 12, 23, 33, 49, 50, 63, 64, 76, 77 |
-| 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | What vLLM keeps once per process exists once per GPU | 3, 8, 31, 32, 65, 66 |
+| 3 | [**Several GPUs in one process**](#patch-3-several-gpus-in-one-process) | What vLLM keeps once per process exists once per GPU | 3, 8, 31, 32, 65, 66, 82 |
 | 4 | [**Keep the GIL off**](#patch-4-keep-the-gil-off) | vLLM's own modules declare that they do not need it, and the server checks it | 26, 27, 28, 62, 67 |
 | 5 | [**Count token ranks without `torch.compile`**](#patch-5-count-token-ranks-without-torchcompile) | Logprobs no longer stop every thread | 25, 68 |
 | 6 | [**Immortal shared objects**](#patch-6-immortal-shared-objects-taken-out) | Taken out on 28 December 2026 | 29, 61 |
-| 7 | [**A thread for the model**](#patch-7-a-thread-for-the-model) | The next step is scheduled while the current one runs | 30 |
+| 7 | [**A thread for the model**](#patch-7-a-thread-for-the-model) | The next step is scheduled while the current one runs | 30, 83 |
 | 8 | [**Prepare requests on other threads**](#patch-8-prepare-requests-on-other-threads) | The engine keeps stepping while a long prompt is hashed | 35 |
 | 9 | [**Shared tokenizing threads**](#patch-9-shared-tokenizing-threads) | Every prompt is its own job, for all API servers | 53 |
 | 10 | [**Shared picture preparation**](#patch-10-shared-picture-preparation) | One cache and one set of threads for all API servers | 54, 55, 69 |
 | 11 | [**No garbage from requests with several prompts**](#patch-11-no-garbage-from-requests-with-several-prompts) | The server no longer stands still while Python collects garbage | 56, 73 |
 | 12 | [**Launch kernels without shared lookups**](#patch-12-launch-kernels-without-shared-lookups) | Two engines no longer wait for each other while they start GPU operations | 58, 70, 78, 79 |
+| 13 | [**Record larger steps**](#patch-13-record-larger-steps) (not about free-threading) | Steps with more than 512 tokens no longer wait for Python on small models | 81 |
 
 Patches 7, 8, 9 and 10 are part of the package and the renderer, so commit 71 holds their present form.
 
@@ -79,6 +80,8 @@ Stock has one GPU per process, so vLLM keeps some GPU state once per process.
 
 The compile cache needs no change any more, because every engine has an index of its own.
 
+**An engine can compile a function while another one works** (`threaded/torch_backports.py`, 29 December). PyTorch 2.11 marks "somebody is tracing" once for the whole process. While one engine compiled a helper, every compiled function called by another engine failed, and its engine stopped. PyTorch marks it per thread since July 2026 ([#168999](https://github.com/pytorch/pytorch/pull/168999)). Until then the fork uses PyTorch's own setting to run the uncompiled function in that moment, with the same result. Usual requests never met this, because nothing is compiled while they are served. From the code, speculative decoding with several GPUs could. It was found with a stage of chapter 2 that lacks patch 5.
+
 ## Patch 4: Keep the GIL off
 
 A library that does not declare support for free threading turns the GIL on for the whole process when it is imported. `PYTHON_GIL=0` prevents that, so the fork asks for it, checks the GIL when the server is ready and while it runs, and logs an error if it is on.
@@ -89,7 +92,7 @@ vLLM's own C++ modules declare that they do not need the GIL: `csrc/core/registr
 
 ## Patch 5: Count token ranks without `torch.compile`
 
-Every call into a function made by `torch.compile` stops all threads of free-threaded Python several times. For logprobs, a small GPU kernel counts the ranks instead, with the same result. `sample/ops/logprobs.py`, `sampler.py`. [PyTorch #209595](https://github.com/pytorch/pytorch/pull/209595) removes the reason for it.
+Every call into a function made by `torch.compile` stops all threads of free-threaded Python several times. For logprobs, a small GPU kernel counts the ranks instead, with the same result. `sample/ops/logprobs.py`, `sampler.py`. [PyTorch #209595](https://github.com/pytorch/pytorch/pull/209595), still open on 29 December, would remove the reason for it.
 
 It has no effect on Qwen3 text models without quantization. Stock uses its newer model runner for them, which has a kernel of its own.
 
@@ -100,6 +103,8 @@ It made 142,000 Python objects permanent, so that threads would not slow each ot
 ## Patch 7: A thread for the model
 
 `threaded/executor.py`. A separate thread builds and runs the model, so the engine schedules the next step meanwhile. It looks for work for 50 ms before it sleeps, because a core that sleeps clocks down. It gives the CPU to other threads if they need it, and never polls with the GIL on. It is not used for embeddings and speculative decoding, where steps do not overlap.
+
+**The engine sleeps while the GPU works** (29 December). It asks the GPU every 50 µs whether the step has finished: `is_ready` in `outputs.py`, `gpu/async_utils.py` and `gpu_model_runner.py`. CUDA's own wait asks without a pause and keeps a core busy, which slows down the threads that launch steps and answer requests. That cost little while Python's launch was slower than the GPU. With patch 13 the engine waits in nearly every step. With 1,024 users and one-token requests, two H200s: 5,277 requests/s before patch 13, 5,178 with it, 5,271 when the engine sleeps. Chats need 6.7 instead of 7.8 cores at the same speed.
 
 ## Patch 8: Prepare requests on other threads
 
@@ -128,6 +133,20 @@ PyTorch looks up attributes by name in every GPU operation that Python starts, a
 With several engines, `torch_backports.py` also makes compiled helper functions safe for several threads.
 
 **Taken out:** switching PyTorch's checks for overridden functions off during the whole forward pass. It broke mixture-of-experts models.
+
+## Patch 13: Record larger steps
+
+**The only patch that has nothing to do with free-threading.** Stock has options for it, `--cudagraph-capture-sizes` and `cudagraph_mode`, and would probably gain from them as well. We have not measured that, because we compare with stock as it is shipped. Any text about the fork's speed on small models has to say so.
+
+vLLM records the GPU operations of a step once and replays them later (CUDA graphs), but only for steps of up to 512 tokens. In a larger step Python launches every operation. For Qwen3-0.6B on an H200 this takes 9 to 13 ms, almost regardless of the size, while the GPU needs 2 to 8 ms for up to 4,000 tokens. Every request in the step waits for it. Chats beside batch requests suffer most, because then nearly every step holds a prompt.
+
+- **The engine finds the useful sizes by itself** (`compilation/cuda_graph.py`). At start it times a few steps, from small to large, and records graphs up to the size at which the GPU needs longer than the launch. That is about 3,800 tokens for Qwen3-0.6B on an H200. Qwen2.5-7B stops at the first try, so it keeps the graphs it had. The search takes about a second.
+- **Whole steps in one graph with the newer model runner** (Qwen3 and others), so that Python does not launch the attention either. The older runner (Qwen2.5, Llama) keeps vLLM's default mode. Its whole-step mode gives wrong answers with FlashAttention 3, also in untouched vLLM 0.22.1.
+- **Off** for mixture-of-experts models, with speculative decoding, or if one of vLLM's options about graphs is set. The option is `-cc.cudagraph_for_every_step`. For users: `docs/design/cuda_graphs.md`.
+
+**Measured on 2× H200** with the engine that sleeps while the GPU works (patch 7), 15 loads, three starts each, against the fork right before this patch. Qwen3-0.6B: chats beside 8 waiting batch clients 2.0 times and their batch prompts 1.2 times, 20 logprobs 1.37, chats 1.22, one-token requests from 16 users on one GPU 1.15. One-token floods from 1,024 users 0.99, within the spread. The 7B, pictures and embeddings do not change, because their steps are limited by the GPU.
+
+`config/compilation.py`, `config/vllm.py`, `gpu/cudagraph_utils.py`, `gpu/input_batch.py`, `gpu/model_runner.py`, `gpu_model_runner.py`, `flash_attn.py`, `flashattn_mla.py`
 
 ## Profiling
 
@@ -165,7 +184,7 @@ All versions equal stock's, except `tokenizers`.
 | `test_executor.py` | The model thread |
 | `test_shared_state.py` | State per GPU and per engine, compiled functions called from several threads |
 
-More are in `test_async_utils.py` and `test_batched_count_greater_than.py`. vLLM's own tests give the same results as on an untouched copy. [`checks/`](checks) compares real servers with stock: every kind of request, metrics, traces, KV events, LoRA, sleeping, pausing, streamed prompts, embeddings, speculation, eager mode and a mixture-of-experts model.
+`tests/v1/cudagraph/test_graph_for_every_step.py` covers patch 13. More are in `test_async_utils.py` and `test_batched_count_greater_than.py`. vLLM's own tests give the same results as on an untouched copy. [`checks/`](checks) compares real servers with stock: every kind of request, metrics, traces, KV events, LoRA, sleeping, pausing, streamed prompts, embeddings, speculation, eager mode and a mixture-of-experts model.
 
 ## Change history
 
@@ -173,3 +192,4 @@ More are in `test_async_utils.py` and `test_batched_count_greater_than.py`. vLLM
 |---|---|
 | Feb to 26 Dec 2026 | See [PATCH_LOG_HISTORY.md](PATCH_LOG_HISTORY.md) |
 | 28 Dec 2026 | **Review of all patches, then rebuilt.** One package around stock's engine loop instead of modules between stock's classes, one option instead of eighteen, 770 changed lines in stock's files instead of 4,500. Patch 6, the hidden modules, the span recorder and the last experiment are out. Compared with the fork before, on 2× RTX 2060 and with five kinds of load, nothing got slower |
+| 29 Dec 2026 | **Patch 13:** graphs for steps that take longer to launch than to run. The engine sleeps while the GPU works (patch 7), and compiled functions no longer fail while another engine compiles (patch 3). All 15 loads measured on 2× H200: no load is slower than before, and every one is faster than stock. Report: `h200_gap_20261229/REPORT.md` (private) |

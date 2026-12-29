@@ -1,0 +1,854 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: SwayamInSync <74960567+SwayamInSync@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 05:57:13 +0530
+Subject: [PATCH] Patch 13: Record graphs for steps that take longer to launch
+ than to run
+
+---
+ docs/design/cuda_graphs.md                    |  12 +
+ .../v1/cudagraph/test_graph_for_every_step.py | 246 ++++++++++++++++++
+ tests/v1/threaded/test_shared_state.py        |   1 +
+ vllm/compilation/cuda_graph.py                |  84 ++++++
+ vllm/config/compilation.py                    |  26 ++
+ vllm/config/vllm.py                           |  51 +++-
+ vllm/v1/attention/backends/flash_attn.py      |   6 +-
+ .../attention/backends/mla/flashattn_mla.py   |   6 +-
+ vllm/v1/worker/gpu/cudagraph_utils.py         |  52 +++-
+ vllm/v1/worker/gpu/input_batch.py             |   4 +-
+ vllm/v1/worker/gpu/model_runner.py            |   1 +
+ vllm/v1/worker/gpu_model_runner.py            |  75 +++++-
+ 12 files changed, 548 insertions(+), 16 deletions(-)
+ create mode 100644 tests/v1/cudagraph/test_graph_for_every_step.py
+
+diff --git a/docs/design/cuda_graphs.md b/docs/design/cuda_graphs.md
+index 718a4a8154..d0296d0d27 100644
+--- a/docs/design/cuda_graphs.md
++++ b/docs/design/cuda_graphs.md
+@@ -57,6 +57,18 @@ While cascade attention is not cudagraph compatible, it is now compatible with a
+ !!! note
+     Not all CUDA Graph modes are compatible with every attention backend. We automatically "downgrade" modes to the closest supported mode. For example, if a backend only supports CUDA Graphs for pure decode/uniform batches, we convert `FULL` to `FULL_AND_PIECEWISE` if piecewise compilation is enabled, and `FULL_DECODE_ONLY` otherwise.
+ 
++### Which steps get a graph
++
++Python launches each GPU operation of a step that has no graph. This takes about the same time for a hundred tokens as for thousands. On a small model or a fast GPU it is longer than the GPU's own work, so the GPU waits, and with it every request in the step. Chats that run beside short prompts notice it most, because then nearly every step contains a prompt.
++
++If no option about graphs is set, `cudagraph_for_every_step` is therefore on:
++
++* Sizes up to 512 tokens always get a graph.
++* For larger sizes, up to `max_num_batched_tokens`, the engine measures at start whether the launch or the GPU is the limit, beginning with the smallest. It records graphs up to the size at which the GPU becomes the limit. Beyond that a graph would make a step slower, because it always runs its full size. On a large model the first measurement ends the search.
++* With the V2 model runner, `FULL` is used instead of `FULL_AND_PIECEWISE` if the attention backend supports it for all batches. Then Python does not launch the attention either.
++
++It is off for mixture-of-experts models and with speculative decoding. To turn it off otherwise, pass `-cc.cudagraph_for_every_step=False`, or set `cudagraph_mode`, `cudagraph_capture_sizes` or `max_cudagraph_capture_size`.
++
+ ## Detailed Design
+ 
+ ### Overview
+diff --git a/tests/v1/cudagraph/test_graph_for_every_step.py b/tests/v1/cudagraph/test_graph_for_every_step.py
+new file mode 100644
+index 0000000000..cf03541962
+--- /dev/null
++++ b/tests/v1/cudagraph/test_graph_for_every_step.py
+@@ -0,0 +1,246 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""Which steps get a recorded graph if no option about graphs is set."""
++
++import contextlib
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from vllm.compilation import cuda_graph
++from vllm.config import CUDAGraphMode
++from vllm.engine.arg_utils import EngineArgs
++from vllm.v1.attention.backend import AttentionCGSupport
++from vllm.v1.worker.gpu import cudagraph_utils
++from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
++
++
++@pytest.fixture
++def make_config(tmp_path):
++    (tmp_path / "config.json").write_text(
++        json.dumps(
++            {
++                "architectures": ["Qwen3ForCausalLM"],
++                "model_type": "qwen3",
++                "hidden_size": 64,
++                "intermediate_size": 64,
++                "num_hidden_layers": 1,
++                "num_attention_heads": 1,
++                "num_key_value_heads": 1,
++                "head_dim": 64,
++                "vocab_size": 128,
++                "max_position_embeddings": 16384,
++            }
++        )
++    )
++
++    def make(
++        max_num_batched_tokens=8192,
++        max_num_seqs=1024,
++        max_model_len=None,
++        **compilation,
++    ):
++        return EngineArgs(
++            model=str(tmp_path),
++            skip_tokenizer_init=True,
++            max_num_seqs=min(max_num_seqs, max_num_batched_tokens),
++            max_model_len=max_model_len,
++            max_num_batched_tokens=max_num_batched_tokens,
++            compilation_config=compilation,
++        ).create_engine_config()
++
++    return make
++
++
++@pytest.mark.parametrize("max_tokens", [256, 512, 700, 2048, 8192, 16384])
++def test_sizes_reach_the_largest_step_with_little_padding(make_config, max_tokens):
++    config = make_config(max_tokens).compilation_config
++    sizes = config.cudagraph_capture_sizes
++    assert config.max_cudagraph_capture_size == sizes[-1] <= max_tokens
++    assert max_tokens - sizes[-1] < max(16, sizes[-1] // 8)
++    small = make_config(max_tokens, cudagraph_for_every_step=False).compilation_config
++    assert [s for s in sizes if s <= 512] == small.cudagraph_capture_sizes
++    for smaller, larger in zip(sizes, sizes[1:]):
++        if smaller >= 512:
++            assert larger - smaller <= smaller // 8
++    assert len(sizes) <= 51 + 8 * 5
++
++
++@pytest.mark.parametrize(
++    "options",
++    [
++        {"cudagraph_mode": "FULL_AND_PIECEWISE"},
++        {"cudagraph_capture_sizes": [1, 2, 512]},
++        {"max_cudagraph_capture_size": 512},
++    ],
++)
++def test_options_about_graphs_keep_their_meaning(make_config, options):
++    config = make_config(**options).compilation_config
++    assert not config.cudagraph_for_every_step
++    assert config.max_cudagraph_capture_size == 512
++    mode = config.resolve_cudagraph_mode_and_sizes(
++        AttentionCGSupport.ALWAYS, None, prefer_full=True
++    )
++    assert mode == CUDAGraphMode.FULL_AND_PIECEWISE
++
++
++@pytest.mark.parametrize(
++    "support, prefer_full, mode",
++    [
++        (AttentionCGSupport.ALWAYS, True, CUDAGraphMode.FULL),
++        (AttentionCGSupport.ALWAYS, False, CUDAGraphMode.FULL_AND_PIECEWISE),
++        (AttentionCGSupport.UNIFORM_BATCH, True, CUDAGraphMode.FULL_AND_PIECEWISE),
++        (AttentionCGSupport.NEVER, True, CUDAGraphMode.PIECEWISE),
++    ],
++)
++def test_whole_steps_are_recorded_where_attention_allows_it(
++    make_config, support, prefer_full, mode
++):
++    config = make_config().compilation_config
++    config.set_splitting_ops_for_v1(all2all_backend="naive")
++    found = config.resolve_cudagraph_mode_and_sizes(
++        support, "backend", prefer_full=prefer_full
++    )
++    assert found == mode
++
++
++def test_the_launch_and_the_gpu_are_timed_apart(monkeypatch):
++    clock = SimpleNamespace(now=0.0, gpu_done=0.0)
++
++    def run_step(launch_ms, gpu_ms):
++        clock.gpu_done = max(clock.gpu_done, clock.now) + gpu_ms
++        clock.now += launch_ms
++
++    def synchronize():
++        clock.now = max(clock.now, clock.gpu_done)
++
++    monkeypatch.setattr(cuda_graph.torch.accelerator, "synchronize", synchronize)
++    monkeypatch.setattr(cuda_graph.time, "perf_counter", lambda: clock.now)
++    assert cuda_graph.launch_time(lambda: run_step(10, 25)) == 10
++    assert cuda_graph.replay_time(lambda: run_step(1, 14)) == 14
++
++
++def test_no_graph_is_larger_than_all_requests_together(make_config):
++    """A dummy step of such a size would need contexts beyond the model's limit."""
++    config = make_config(8192, max_num_seqs=3, max_model_len=1000).compilation_config
++    assert 2700 < config.max_cudagraph_capture_size <= 3000
++
++
++@pytest.mark.parametrize("num_reqs, num_tokens", [(3, 3), (5, 64), (7, 700)])
++def test_dummy_requests_have_about_the_same_length(num_reqs, num_tokens):
++    buffers = InputBuffers(max_num_reqs=8, max_num_tokens=1024, device="cpu")
++    batch = InputBatch.make_dummy(num_reqs, num_tokens, buffers)
++    lengths = batch.num_scheduled_tokens
++    assert lengths.sum() == num_tokens and lengths.max() - lengths.min() <= 1
++    assert batch.seq_lens.tolist() == lengths.tolist()
++    ends = buffers.query_start_loc[1:].tolist()
++    assert ends[:num_reqs] == lengths.cumsum().tolist()
++    assert ends[num_reqs:] == [num_tokens] * (8 - num_reqs)
++
++
++def groups_of_one(monkeypatch):
++    monkeypatch.setattr(
++        cuda_graph, "get_world_group", lambda: SimpleNamespace(world_size=1)
++    )
++
++
++@pytest.mark.parametrize("limit", [0, 576, 640, 1000, 1024, 5000, 8191, 8192, 10**9])
++def test_the_largest_useful_size_is_found_quickly(make_config, monkeypatch, limit):
++    groups_of_one(monkeypatch)
++    config = make_config()
++    sizes = config.compilation_config.cudagraph_capture_sizes
++    tried = []
++
++    def measure(num_tokens):
++        tried.append(num_tokens)
++        return 1.0, 0.9 if num_tokens <= limit else 1.1
++
++    cuda_graph.keep_useful_capture_sizes(config, measure)
++    kept = config.compilation_config.cudagraph_capture_sizes
++    assert kept == [s for s in sizes if s <= max(limit, 512)]
++    assert config.compilation_config.max_cudagraph_capture_size == kept[-1]
++    # A large model pays for one try, and no size is tried that is far too large.
++    assert tried[0] == 576 and len(tried) <= 9 and len(set(tried)) == len(tried)
++    assert len(tried) == 1 or limit > 0
++    assert max(tried) <= max(576, 3 * limit)
++
++
++def test_one_rank_is_enough_to_drop_a_size(make_config, monkeypatch):
++    """The ranks of a model must run a step in the same way, whatever each measures."""
++    config = make_config()
++    votes = []
++
++    def all_reduce(vote, op, group):
++        votes.append((group, int(vote)))
++        vote.fill_(int(vote) and len(votes) < 3)
++
++    group = SimpleNamespace(world_size=2, cpu_group="cpu")
++    monkeypatch.setattr(cuda_graph, "get_world_group", lambda: group)
++    monkeypatch.setattr("torch.distributed.all_reduce", all_reduce)
++    cuda_graph.keep_useful_capture_sizes(config, lambda num_tokens: (1.0, 0.9))
++    # 576, then two sizes more; the other rank refuses from there on.
++    assert votes and all(vote == ("cpu", 1) for vote in votes)
++    assert config.compilation_config.max_cudagraph_capture_size == 704
++
++
++@pytest.mark.parametrize("launch_ms", [0.1, 1, 10, 100])
++def test_no_graph_where_the_gpu_is_the_limit(make_config, monkeypatch, launch_ms):
++    """The GPU needs 0.01 ms for each token, a launch always takes the same time."""
++    groups_of_one(monkeypatch)
++    group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
++    monkeypatch.setattr(cudagraph_utils, "get_pp_group", lambda: group)
++    monkeypatch.setattr(
++        cudagraph_utils, "graph_capture", lambda device: contextlib.nullcontext()
++    )
++    monkeypatch.setattr(cudagraph_utils, "is_global_first_rank", lambda: False)
++    platform = SimpleNamespace(get_global_graph_pool=lambda: None)
++    monkeypatch.setattr(cudagraph_utils, "current_platform", platform)
++    tokens, recorded = [0], []
++    monkeypatch.setattr(cudagraph_utils, "launch_time", lambda run: launch_ms)
++    monkeypatch.setattr(cudagraph_utils, "replay_time", lambda run: 0.01 * tokens[0])
++    config = make_config(2048)
++    sizes = config.compilation_config.cudagraph_capture_sizes
++    manager = cudagraph_utils.CudaGraphManager(
++        config, "cuda", CUDAGraphMode.PIECEWISE, decode_query_len=1
++    )
++
++    def create_forward_fn(desc):
++        def run(mode):
++            tokens[0] = desc.num_tokens
++            if mode == CUDAGraphMode.PIECEWISE:
++                recorded.append(desc.num_tokens)
++
++        return run, None
++
++    manager.capture(create_forward_fn)
++    # Steps of up to 512 tokens always have a graph.
++    expected = max(s for s in sizes if s <= 512 or 0.01 * s < launch_ms)
++    for num_tokens in (1, 500, 512, 513, 900, 1000, 1500, 2048):
++        desc = manager.dispatch(1, num_tokens, None)
++        assert (desc.cg_mode == CUDAGraphMode.NONE) == (num_tokens > expected)
++        assert desc.num_tokens >= num_tokens
++    # Only what is useful is recorded for good, the largest first.
++    assert recorded[-len(sizes) :][-1] == sizes[0]
++    kept = [s for s in sizes if s <= expected]
++    assert recorded[-len(kept) :] == kept[::-1]
++
++
++@pytest.mark.parametrize("option", [None, True])
++@pytest.mark.parametrize("what", ["experts", "drafts"])
++def test_not_for_experts_and_draft_models(make_config, monkeypatch, option, what):
++    config = make_config()
++    config.compilation_config.cudagraph_mode = None
++    config.compilation_config.cudagraph_capture_sizes = None
++    config.compilation_config.max_cudagraph_capture_size = None
++    config.compilation_config.cudagraph_for_every_step = option
++    if what == "experts":
++        monkeypatch.setattr(type(config.model_config), "is_moe", True)
++    else:
++        config.speculative_config = SimpleNamespace()
++    if option:
++        with pytest.raises(ValueError, match="cudagraph_for_every_step"):
++            config._set_cudagraph_for_every_step()
++    else:
++        config._set_cudagraph_for_every_step()
++        assert config.compilation_config.cudagraph_for_every_step is False
+diff --git a/tests/v1/threaded/test_shared_state.py b/tests/v1/threaded/test_shared_state.py
+index 3c00995e90..f29ecaf8ec 100644
+--- a/tests/v1/threaded/test_shared_state.py
++++ b/tests/v1/threaded/test_shared_state.py
+@@ -93,6 +93,7 @@ def test_graphs_are_captured_on_the_engines_own_stream(monkeypatch):
+     monkeypatch.setattr(gu, "current_stream", lambda: "own stream")
+     manager = object.__new__(gu.CudaGraphManager)
+     manager.device, manager.pool, manager.graphs = "cuda:1", None, {}
++    manager.compilation_config = SimpleNamespace(cudagraph_for_every_step=False)
+     desc = gu.BatchExecutionDescriptor(
+         cg_mode=CUDAGraphMode.FULL, num_tokens=1, num_reqs=1
+     )
+diff --git a/vllm/compilation/cuda_graph.py b/vllm/compilation/cuda_graph.py
+index c058757a72..9e90fb75e4 100644
+--- a/vllm/compilation/cuda_graph.py
++++ b/vllm/compilation/cuda_graph.py
+@@ -2,6 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import dataclasses
++import statistics
++import time
+ import weakref
+ from collections import Counter
+ from collections.abc import Callable
+@@ -16,6 +18,7 @@ from vllm.compilation.counter import compilation_counter
+ from vllm.compilation.monitor import validate_cudagraph_capturing_enabled
+ from vllm.config import CUDAGraphMode, VllmConfig
+ from vllm.distributed.device_communicators.pynccl_allocator import set_graph_pool_id
++from vllm.distributed.parallel_state import get_dp_group, get_world_group
+ from vllm.forward_context import (
+     BatchDescriptor,
+     get_forward_context,
+@@ -142,6 +145,87 @@ class CUDAGraphOptions:
+     weak_ref_output: bool = True
+ 
+ 
++# Steps of up to this many tokens always have a graph.
++ALWAYS_RECORDED_TOKENS = 512
++# The prompts of the steps that are timed, to decide about larger ones.
++TIMED_PROMPT_TOKENS = 32
++
++
++def launch_time(run_step: Callable[[], Any]) -> float:
++    """Seconds that Python needs to launch a step without a graph."""
++    run_step()  # the first run also compiles and allocates
++    return _median_time(run_step, wait_for_gpu=False)
++
++
++def replay_time(replay: Callable[[], Any]) -> float:
++    """Seconds that the GPU needs for a recorded step."""
++    return _median_time(replay, wait_for_gpu=True)
++
++
++def _median_time(run_step: Callable[[], Any], wait_for_gpu: bool) -> float:
++    seconds = []
++    for _ in range(5):
++        torch.accelerator.synchronize()
++        begin = time.perf_counter()
++        run_step()
++        if wait_for_gpu:
++            torch.accelerator.synchronize()
++        seconds.append(time.perf_counter() - begin)
++    return statistics.median(seconds)
++
++
++def keep_useful_capture_sizes(
++    vllm_config: VllmConfig, measure: Callable[[int], tuple[float, float]]
++) -> None:
++    """Drop the graph sizes for which the GPU is the limit, not the launch.
++
++    `measure` returns `launch_time` and `replay_time` for a number of tokens. Beyond the
++    limit a graph makes a step slower, because it always runs its full size.
++    """
++    config = vllm_config.compilation_config
++    sizes = config.cudagraph_capture_sizes or []
++    large = [size for size in sizes if size > ALWAYS_RECORDED_TOKENS]
++
++    def is_useful(index: int) -> bool:
++        seconds_to_launch, seconds_to_run = measure(large[index])
++        return _all_ranks_agree(vllm_config, seconds_to_run < seconds_to_launch)
++
++    # Start with the smallest: on a large model that is the only one to try.
++    useful, step = 0, 1
++    while useful < len(large) and is_useful(min(useful + step, len(large)) - 1):
++        useful, step = min(useful + step, len(large)), 2 * step
++    too_large = min(useful + step, len(large))
++    while too_large - useful > 1:
++        middle = (useful + too_large) // 2
++        if is_useful(middle - 1):
++            useful = middle
++        else:
++            too_large = middle
++    if useful == len(large):
++        return
++    config.cudagraph_capture_sizes = sizes[: len(sizes) - len(large) + useful]
++    config.max_cudagraph_capture_size = config.cudagraph_capture_sizes[-1]
++    logger.info(
++        "No CUDA graphs for steps of more than %d tokens: there the GPU is the limit, "
++        "not the launch.",
++        config.max_cudagraph_capture_size,
++    )
++
++
++def _all_ranks_agree(vllm_config: VllmConfig, useful: bool) -> bool:
++    """Whether a graph is useful on every rank. All must run a step in the same way."""
++    groups = [get_world_group()]
++    if vllm_config.parallel_config.data_parallel_size > 1:
++        groups.append(get_dp_group())
++    vote = torch.tensor([useful], dtype=torch.int32)
++    for group in groups:
++        if group.world_size > 1:
++            torch.distributed.all_reduce(
++                vote, op=torch.distributed.ReduceOp.MIN, group=group.cpu_group
++            )
++    return bool(vote.item())
++
++
+ class CUDAGraphWrapper:
+     """Wraps a runnable to add CUDA graph capturing and replaying ability. And
+     provide attribute access to the underlying `runnable` via `__getattr__`.
+diff --git a/vllm/config/compilation.py b/vllm/config/compilation.py
+index 7b9478035e..e0308bc90e 100644
+--- a/vllm/config/compilation.py
++++ b/vllm/config/compilation.py
+@@ -623,6 +623,22 @@ class CompilationConfig:
+     Warning: This flag is new and subject to change in addition
+     more modes may be added.
+     """
++    cudagraph_for_every_step: bool = None  # type: ignore[assignment]
++    """Record graphs for steps of all sizes, not only for small ones.
++
++    Python launches each GPU operation of a step without a graph, which takes about as
++    long for a hundred tokens as for thousands. On a small model or a fast GPU this is
++    longer than the GPU's work, and all requests in the step wait for it.
++
++    When the engine starts, it measures up to which size a graph is useful, at most up
++    to `max_num_batched_tokens`. Beyond that the GPU is the limit, not the launch, and
++    no graphs are recorded. A large model stops at the first size that it tries.
++
++    The V2 model runner records the whole step in one graph, attention included, if the
++    attention backend supports that.
++
++    - None (default): on if no other option about the mode or sizes of graphs is set,
++      except for mixture-of-experts models and with speculative decoding."""
+     cudagraph_num_of_warmups: int = 0
+     """Number of warmup runs for cudagraph.
+     It means the first several runs will be treated as warmup runs.
+@@ -874,6 +890,7 @@ class CompilationConfig:
+         "level",
+         "mode",
+         "cudagraph_mode",
++        "cudagraph_for_every_step",
+         "max_cudagraph_capture_size",
+         "use_inductor_graph_partition",
+         "ir_enable_torch_wrap",
+@@ -1324,6 +1341,7 @@ class CompilationConfig:
+         kv_cache_config: "KVCacheConfig | None" = None,
+         max_num_reqs: int | None = None,
+         is_profiling: bool = False,
++        prefer_full: bool = False,
+     ) -> CUDAGraphMode:
+         from vllm.v1.attention.backend import AttentionCGSupport
+ 
+@@ -1332,6 +1350,14 @@ class CompilationConfig:
+             self.cudagraph_mode = CUDAGraphMode.NONE
+             return CUDAGraphMode.NONE
+ 
++        if (
++            prefer_full
++            and self.cudagraph_for_every_step
++            and cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
++            and min_cg_support == AttentionCGSupport.ALWAYS
++        ):
++            cudagraph_mode = CUDAGraphMode.FULL
++
+         # Check cudagraph for mixed batch is supported
+         if (
+             cudagraph_mode.mixed_mode() == CUDAGraphMode.FULL
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 5d3ce481da..855cf46519 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1111,6 +1111,8 @@ class VllmConfig:
+         # but before fusion defaults are applied as those may depend on op priority.
+         self.kernel_config.set_platform_defaults(self)
+ 
++        self._set_cudagraph_for_every_step()
++
+         default_config = OPTIMIZATION_LEVEL_TO_CONFIG[self.optimization_level]
+         self._apply_optimization_level_defaults(default_config)
+         if self.kernel_config.enable_flashinfer_autotune is None:
+@@ -1598,6 +1600,26 @@ class VllmConfig:
+                     f" got {max_num_batched_tokens=} and {max_num_scheduled_tokens=}."
+                 )
+ 
++    def _set_cudagraph_for_every_step(self) -> None:
++        config = self.compilation_config
++        # Draft models have graphs of their own, and a mixture of experts tunes its
++        # kernels for every size up to the largest graph. Neither is supported yet.
++        supported = self.speculative_config is None and not (
++            self.model_config is not None and self.model_config.is_moe
++        )
++        if config.cudagraph_for_every_step is None:
++            config.cudagraph_for_every_step = (
++                supported
++                and config.cudagraph_mode is None
++                and config.cudagraph_capture_sizes is None
++                and config.max_cudagraph_capture_size is None
++            )
++        elif config.cudagraph_for_every_step and not supported:
++            raise ValueError(
++                "cudagraph_for_every_step is not supported with speculative decoding "
++                "or for mixture-of-experts models."
++            )
++
+     def _set_cudagraph_sizes(self):
+         """
+         vLLM defines the default candidate list of batch sizes for CUDA graph
+@@ -1658,9 +1680,17 @@ class VllmConfig:
+                     and self.speculative_config.num_speculative_tokens
+                 ):
+                     decode_query_len += self.speculative_config.num_speculative_tokens
+-                max_cudagraph_capture_size = min(
+-                    self.scheduler_config.max_num_seqs * decode_query_len * 2, 512
+-                )
++                if self.compilation_config.cudagraph_for_every_step:
++                    # As many tokens as the requests can have, at most one step's
++                    max_cudagraph_capture_size = min(
++                        self.scheduler_config.max_num_batched_tokens,
++                        self.scheduler_config.max_num_seqs
++                        * self.model_config.max_model_len,
++                    )
++                else:
++                    max_cudagraph_capture_size = min(
++                        self.scheduler_config.max_num_seqs * decode_query_len * 2, 512
++                    )
+             max_num_tokens = self.scheduler_config.max_num_batched_tokens
+             max_cudagraph_capture_size = min(max_num_tokens, max_cudagraph_capture_size)
+ 
+@@ -1699,9 +1729,18 @@ class VllmConfig:
+                     )
+                 if max_cudagraph_capture_size >= 256:
+                     # Step size 16 for larger batch sizes
+-                    cudagraph_capture_sizes += list(
+-                        range(256, max_cudagraph_capture_size + 1, 16)
+-                    )
++                    last = max_cudagraph_capture_size
++                    if self.compilation_config.cudagraph_for_every_step:
++                        last = min(last, 512)
++                    cudagraph_capture_sizes += list(range(256, last + 1, 16))
++                    # Beyond that eight sizes for each doubling, so that at most an
++                    # eighth of a step is padding.
++                    while last < max_cudagraph_capture_size:
++                        end = min(2 * last, max_cudagraph_capture_size)
++                        cudagraph_capture_sizes += list(
++                            range(last + last // 8, end + 1, last // 8)
++                        )
++                        last *= 2
+                 # ensure max_num_tokens is captured if within max capture size
+                 if (
+                     max_num_tokens <= max_cudagraph_capture_size
+diff --git a/vllm/v1/attention/backends/flash_attn.py b/vllm/v1/attention/backends/flash_attn.py
+index dc041485bd..62fbf47d57 100755
+--- a/vllm/v1/attention/backends/flash_attn.py
++++ b/vllm/v1/attention/backends/flash_attn.py
+@@ -428,10 +428,12 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
+                     aot_schedule = False
+ 
+         max_num_splits = 0  # 0 means use FA3's heuristics, not CG compatible
++        # Not known in __init__, as large sizes may have been dropped since.
++        max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
+         if (
+             self.use_full_cuda_graph
+-            and self.max_cudagraph_size is not None
+-            and num_actual_tokens <= self.max_cudagraph_size
++            and max_cudagraph_size is not None
++            and num_actual_tokens <= max_cudagraph_size
+         ):
+             # NOTE(woosuk): Setting num_splits > 1 may increase the memory
+             # usage, because the intermediate buffers of size [num_splits,
+diff --git a/vllm/v1/attention/backends/mla/flashattn_mla.py b/vllm/v1/attention/backends/mla/flashattn_mla.py
+index bd947296e8..7d3ae6c30b 100644
+--- a/vllm/v1/attention/backends/mla/flashattn_mla.py
++++ b/vllm/v1/attention/backends/mla/flashattn_mla.py
+@@ -200,10 +200,12 @@ class FlashAttnMLAMetadataBuilder(MLACommonMetadataBuilder[FlashAttnMLAMetadata]
+ 
+         # For Flash Attention MLA + full cudagraph
+         max_num_splits = 0
++        # Not known in __init__, as large sizes may have been dropped since.
++        max_cudagraph_size = self.compilation_config.max_cudagraph_capture_size
+         if (
+             self.use_full_cuda_graph
+-            and self.max_cudagraph_size is not None
+-            and num_decode_tokens <= self.max_cudagraph_size
++            and max_cudagraph_size is not None
++            and num_decode_tokens <= max_cudagraph_size
+         ):
+             # NOTE(woosuk): Setting num_splits > 1 may increase the memory
+             # usage, because the intermediate buffers of size [num_splits,
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index ed90c3093b..2120fc6fc8 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -2,7 +2,8 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ from collections import defaultdict
+ from collections.abc import Callable
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
++from functools import partial
+ from typing import Any, NamedTuple
+ 
+ import torch
+@@ -10,6 +11,12 @@ import torch.nn as nn
+ from tqdm import tqdm
+ 
+ from vllm.compilation.counter import compilation_counter
++from vllm.compilation.cuda_graph import (
++    TIMED_PROMPT_TOKENS,
++    keep_useful_capture_sizes,
++    launch_time,
++    replay_time,
++)
+ from vllm.config import VllmConfig
+ from vllm.config.compilation import CUDAGraphMode
+ from vllm.distributed.parallel_state import (
+@@ -204,6 +211,8 @@ class CudaGraphManager:
+             BatchExecutionDescriptor, CapturedAttentionState
+         ] = {}
+         with graph_capture(device=self.device):
++            if self.compilation_config.cudagraph_for_every_step:
++                self._drop_useless_sizes(create_forward_fn)
+             # Capture in order: PIECEWISE first, then FULL. PIECEWISE has larger
+             # activations so FULL activations should fit in already allocated
+             # buffers in the graph pool.
+@@ -258,6 +267,42 @@ class CudaGraphManager:
+         self._graphs_captured = True
+         return captured_attn_states
+ 
++    def _free_outputs(self) -> None:
++        """Free the buffers that are as large as the first size that ran."""
++
++    def _drop_useless_sizes(
++        self,
++        create_forward_fn: Callable[
++            [BatchExecutionDescriptor],
++            tuple[Callable[[CUDAGraphMode], None], CapturedAttentionState],
++        ],
++    ) -> None:
++        mode = self.cudagraph_mode.mixed_mode()
++        descs = {desc.num_tokens: desc for desc in self._capture_descs.get(mode, ())}
++        if not descs:
++            return
++
++        def measure(num_tokens: int) -> tuple[float, float]:
++            self._free_outputs()
++            num_reqs = min(num_tokens // TIMED_PROMPT_TOKENS, self.max_num_reqs)
++            forward_fn, _ = create_forward_fn(
++                replace(descs[num_tokens], num_reqs=num_reqs)
++            )
++            without_graph = partial(forward_fn, CUDAGraphMode.NONE)
++            seconds_to_launch = launch_time(without_graph)
++            if mode == CUDAGraphMode.PIECEWISE:
++                forward_fn(mode)
++                return seconds_to_launch, replay_time(partial(forward_fn, mode))
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph, stream=current_stream()):
++                without_graph()
++            return seconds_to_launch, replay_time(graph.replay)
++
++        keep_useful_capture_sizes(self.vllm_config, measure)
++        self._free_outputs()
++        self._candidates, self._capture_descs = [], {}
++        self._init_candidates()
++
+     def dispatch(
+         self,
+         num_reqs: int,
+@@ -306,6 +351,11 @@ class ModelCudaGraphManager(CudaGraphManager):
+         self.use_aux_hidden_state_outputs = False
+         self.intermediate_tensors: IntermediateTensors | None = None
+ 
++    def _free_outputs(self) -> None:
++        self.hidden_states = None
++        self.aux_hidden_states = []
++        self.intermediate_tensors = None
++
+     def capture(
+         self,
+         model: nn.Module,
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index b253d7d8c0..2d790e91fe 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -101,12 +101,12 @@ class InputBatch:
+         expanded_local_pos = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+ 
+         num_scheduled_tokens = np.full(num_reqs, num_tokens // num_reqs, dtype=np.int32)
+-        num_scheduled_tokens[-1] += num_tokens % num_reqs
++        num_scheduled_tokens[: num_tokens % num_reqs] += 1
+         assert int(num_scheduled_tokens.sum()) == num_tokens
+ 
+         # seq_len equals to query_len
+         input_buffers.seq_lens[:num_reqs] = num_tokens // num_reqs
+-        input_buffers.seq_lens[num_reqs - 1] += num_tokens % num_reqs
++        input_buffers.seq_lens[: num_tokens % num_reqs] += 1
+         # Pad for full CUDA graph mode.
+         input_buffers.seq_lens[num_reqs:] = 0
+         seq_lens = input_buffers.seq_lens[:num_reqs]
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 52b4475508..46f5a7240d 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -418,6 +418,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+             self.parallel_config.tensor_parallel_size,
+             self.kv_cache_config,
+             self.max_num_reqs,
++            prefer_full=True,
+         )
+         self.cudagraph_manager = ModelCudaGraphManager(
+             self.vllm_config,
+diff --git a/vllm/v1/worker/gpu_model_runner.py b/vllm/v1/worker/gpu_model_runner.py
+index 849fb0620a..80c3caa003 100644
+--- a/vllm/v1/worker/gpu_model_runner.py
++++ b/vllm/v1/worker/gpu_model_runner.py
+@@ -4,6 +4,7 @@
+ import functools
+ import gc
+ import itertools
++import math
+ import threading
+ import time
+ from collections import defaultdict
+@@ -11,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
+ from contextlib import contextmanager
+ from copy import copy, deepcopy
+ from dataclasses import dataclass, replace
+-from functools import reduce
++from functools import partial, reduce
+ from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias, cast
+ 
+ import numpy as np
+@@ -26,7 +27,13 @@ from vllm.compilation.breakable_cudagraph import (
+     is_breakable_cudagraph_enabled,
+ )
+ from vllm.compilation.counter import compilation_counter
+-from vllm.compilation.cuda_graph import CUDAGraphStat, CUDAGraphWrapper
++from vllm.compilation.cuda_graph import (
++    CUDAGraphStat,
++    CUDAGraphWrapper,
++    keep_useful_capture_sizes,
++    launch_time,
++    replay_time,
++)
+ from vllm.compilation.monitor import set_cudagraph_capturing_enabled
+ from vllm.config import (
+     CompilationMode,
+@@ -806,6 +813,7 @@ class GPUModelRunner(
+ 
+         # Cudagraph dispatcher for runtime cudagraph dispatching.
+         self.cudagraph_dispatcher = CudagraphDispatcher(self.vllm_config)
++        self._useless_graph_sizes_dropped = False
+ 
+         self.mm_budget = (
+             MultiModalBudget(self.vllm_config, self.mm_registry)
+@@ -6184,7 +6192,10 @@ class GPUModelRunner(
+ 
+         kv_cache_spec = self.get_kv_cache_spec()
+         kv_cache_groups = get_kv_cache_groups(self.vllm_config, kv_cache_spec)
+-        min_blocks = self.compilation_config.max_cudagraph_capture_size or 1
++        # One block for each request that a graph can hold
++        min_blocks = min(
++            self.compilation_config.max_cudagraph_capture_size or 1, self.max_num_reqs
++        )
+ 
+         # Temporarily change num_gpu_blocks_override to allocate a minimal KV cache
+         saved_override = self.cache_config.num_gpu_blocks_override
+@@ -6268,6 +6279,7 @@ class GPUModelRunner(
+ 
+         saved_num_cudagraph_captured = compilation_counter.num_cudagraph_captured
+ 
++        self._drop_useless_graph_sizes()
+         capture_descs = self.cudagraph_dispatcher.get_capture_descs()
+ 
+         total_graphs = sum(len(descs) for _, descs in capture_descs)
+@@ -6367,6 +6379,62 @@ class GPUModelRunner(
+ 
+         return int(total_estimate)
+ 
++    def _drop_useless_graph_sizes(self) -> None:
++        if (
++            not self.compilation_config.cudagraph_for_every_step
++            or self._useless_graph_sizes_dropped
++        ):
++            return
++        self._useless_graph_sizes_dropped = True
++        dispatcher = self.cudagraph_dispatcher
++        mode = dispatcher.cudagraph_mode.mixed_mode()
++        num_active_loras = max(
++            (desc.num_active_loras for desc in dispatcher.cudagraph_keys[mode]),
++            default=0,
++        )
++
++        def measure(num_tokens: int) -> tuple[float, float]:
++            if mode != CUDAGraphMode.PIECEWISE:
++                return 0.0, math.inf  # this model runner has no large full graphs
++            run = partial(
++                self._dummy_run,
++                num_tokens,
++                allow_microbatching=False,
++                skip_eplb=True,
++                remove_lora=False,
++                num_active_loras=num_active_loras,
++            )
++            seconds_to_launch = launch_time(
++                partial(run, cudagraph_runtime_mode=CUDAGraphMode.NONE)
++            )
++            run(cudagraph_runtime_mode=mode, is_graph_capturing=True)
++            return seconds_to_launch, replay_time(
++                partial(run, cudagraph_runtime_mode=mode)
++            )
++
++        wrappers: list[Any] = [
++            *CUDAGraphWrapper.instances_of(self.vllm_config),
++            *BreakableCUDAGraphWrapper.instances_of(self.vllm_config),
++        ]
++        pools = [wrapper.graph_pool for wrapper in wrappers]
++        temporary_pool = current_platform.graph_pool_handle()
++        for wrapper in wrappers:
++            wrapper.graph_pool = temporary_pool
++        set_cudagraph_capturing_enabled(True)
++        with graph_capture(device=self.device):
++            keep_useful_capture_sizes(self.vllm_config, measure)
++        set_cudagraph_capturing_enabled(False)
++        for wrapper, pool in zip(wrappers, pools):
++            wrapper.clear_graphs()
++            wrapper.graph_pool = pool
++        self.maybe_remove_all_loras(self.lora_config)
++
++        for keys in dispatcher.cudagraph_keys.values():
++            keys.clear()
++        dispatcher.initialize_cudagraph_keys(
++            dispatcher.cudagraph_mode, self.uniform_decode_query_len
++        )
++
+     @instrument(span_name="Capture model")
+     def capture_model(self) -> int:
+         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
+@@ -6406,6 +6474,7 @@ class GPUModelRunner(
+         compilation_counter.num_gpu_runner_capture_triggers += 1
+ 
+         start_time = time.perf_counter()
++        self._drop_useless_graph_sizes()
+ 
+         # Trigger CUDA graph capture for specific shapes.
+         # Capture the large shapes first so that the smaller shapes
